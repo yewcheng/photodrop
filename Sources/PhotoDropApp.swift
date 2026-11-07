@@ -7,6 +7,11 @@ import SwiftUI
 struct PhotoDropApp: App {
     init() {
         Diag.start()
+        // Copies being sent live in tmp and are removed after sending; if iOS kills the app mid-send they stay behind.
+        let tmp = FileManager.default.temporaryDirectory
+        for file in (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? [] {
+            try? FileManager.default.removeItem(at: file)
+        }
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Uploader.backgroundTaskId, using: nil) { task in
             Task { @MainActor in await Uploader.shared.handleBackground(task as! BGProcessingTask) }
         }
