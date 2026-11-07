@@ -71,7 +71,8 @@ struct ContentView: View {
         } message: {
             Text(DeleteButtons.warning(uploader))
         }
-        .onOpenURL { pairLink = $0.absoluteString }
+        // SideStore opens the app with its own URL after an update; only pairing links open the sheet.
+        .onOpenURL { if Pairing.parse($0.absoluteString) != nil { pairLink = $0.absoluteString } }
         .sheet(isPresented: Binding(get: { pairLink != nil }, set: { if !$0 { pairLink = nil } })) {
             PairSheet(scanned: pairLink) { Task { await uploader.refresh() } }
         }
