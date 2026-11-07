@@ -248,7 +248,8 @@ private struct PickView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .top) {
-            Text("Tap to view. Tap the circle to mark for deletion.")
+            // The result of the last delete, here too: otherwise a refusal is only shown a screen back.
+            Text(uploader.deleteMessage ?? "Tap to view. Tap the circle to mark for deletion.")
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(6).background(.bar)
         }
         .toolbar {
