@@ -12,6 +12,8 @@ struct PhotoDropApp: App {
         for file in (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? [] {
             try? FileManager.default.removeItem(at: file)
         }
+        Diag.note("tmp cleared")
+        Diag.noteStorage()
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Uploader.backgroundTaskId, using: nil) { task in
             Task { @MainActor in await Uploader.shared.handleBackground(task as! BGProcessingTask) }
         }

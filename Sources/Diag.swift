@@ -15,6 +15,22 @@ enum Diag {
             Diag.note("EXCEPTION \(exception.name.rawValue): \(exception.reason ?? "")\n" + exception.callStackSymbols.prefix(25).joined(separator: "\n"))
         }
         note("launch \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "?")")
+        noteStorage()
+    }
+
+    /// MB used by each top-level folder of the app's container (and tmp's largest files), to see what fills it.
+    static func noteStorage() {
+        let fm = FileManager.default
+        func files(_ dir: URL) -> [(URL, Int)] {
+            (fm.enumerator(at: dir, includingPropertiesForKeys: [.totalFileAllocatedSizeKey])?.allObjects as? [URL] ?? [])
+                .map { ($0, (try? $0.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0) }
+        }
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        for dir in (try? fm.contentsOfDirectory(at: home, includingPropertiesForKeys: nil)) ?? [] {
+            let all = files(dir)
+            let biggest = all.sorted { $0.1 > $1.1 }.prefix(3).map { "\($0.0.lastPathComponent) \($0.1 >> 20)MB" }
+            note("storage \(dir.lastPathComponent): \(all.reduce(0) { $0 + $1.1 } >> 20)MB in \(all.count) files; \(biggest.joined(separator: ", "))")
+        }
     }
 
     static func note(_ text: String) {
