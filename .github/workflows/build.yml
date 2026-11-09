@@ -10,7 +10,7 @@ jobs:
     runs-on: macos-15 # has the iOS 26 SDK, for sends that carry on in the background
     timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - uses: actions/checkout@v4
@@ -63,20 +63,28 @@ jobs:
           cp -R build-device/Build/Products/Release-iphoneos/PhotoDrop.app out/Payload/
           cd out && zip -qry PhotoDrop-unsigned.ipa Payload
 
-      - name: Publish release and SideStore source
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # This repo is private; SideStore downloads from the public yewcheng/apps repo.
+      - uses: actions/checkout@v4
+        with:
+          repository: yewcheng/apps
+          ssh-key: ${{ secrets.APPS_DEPLOY_KEY }}
+          path: apps
+
+      - name: Publish to the SideStore source
         run: |
           set -euo pipefail
           VERSION="0.1.${{ github.run_number }}"
-          gh release create "v$VERSION" out/PhotoDrop-unsigned.ipa \
-            --title "PhotoDrop $VERSION" --notes "Unsigned: SideStore signs it on install."
+          git -C apps rm -q --ignore-unmatch 'photodrop/PhotoDrop-*.ipa'
+          cp out/PhotoDrop-unsigned.ipa "apps/photodrop/PhotoDrop-$VERSION.ipa"
+          cp icon.png apps/photodrop/icon.png
           SIZE=$(stat -f%z out/PhotoDrop-unsigned.ipa)
-          URL="https://github.com/${{ github.repository }}/releases/download/v$VERSION/PhotoDrop-unsigned.ipa"
-          python3 scripts/make_source.py "$VERSION" "$SIZE" "$(date -u +%Y-%m-%d)" "$URL" > source.json
+          URL="https://raw.githubusercontent.com/yewcheng/apps/main/photodrop/PhotoDrop-$VERSION.ipa"
+          python3 scripts/make_source.py "$VERSION" "$SIZE" "$(date -u +%Y-%m-%d)" "$URL" > apps/photodrop/source.json
+          cd apps
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add source.json
-          git diff --cached --quiet && exit 0
-          git commit -m "Publish $VERSION to the SideStore source [skip ci]"
-          git push
+          git add -A
+          git commit -m "Publish PhotoDrop $VERSION"
+          # DualScreen's build may have pushed in the meantime.
+          for i in 1 2 3; do git push && exit 0; git pull -q --rebase; done
+          exit 1

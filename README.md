@@ -8,7 +8,7 @@ home desktop over Tailscale, in two stages:
    holding copy deleted. The app never deletes anything from the phone.
 
 - `Sources/`: the iPhone app. Built by GitHub Actions, installed with SideStore
-  from `https://raw.githubusercontent.com/yewcheng/photodrop/main/source.json`.
+  from `https://raw.githubusercontent.com/yewcheng/apps/main/photodrop/source.json`.
 - `server/`: the laptop receiver. It listens on localhost and is exposed with
   `tailscale serve --bg --https=5443 8860`.
 

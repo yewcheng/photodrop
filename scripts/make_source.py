@@ -7,7 +7,7 @@ Usage: make_source.py <version> <size-bytes> <iso-date> <download-url>
 import json
 import sys
 
-ICON_URL = "https://raw.githubusercontent.com/yewcheng/photodrop/main/icon.png"
+ICON_URL = "https://raw.githubusercontent.com/yewcheng/apps/main/photodrop/icon.png"
 DESCRIPTION = "Copies original photos, videos and Live Photos to your own laptop over Tailscale."
 
 version, size, date, url = sys.argv[1:5]
