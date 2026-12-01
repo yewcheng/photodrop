@@ -166,21 +166,32 @@ final class NotesStore: ObservableObject {
 
     // MARK: Reading screenshots
 
+    /// Progress of the current read, for the clean-up run's Lock Screen progress.
+    private(set) var readDone = 0
+    private(set) var readTotal = 0
+
     /// Reads any screenshots not read before. Safe to call often: it does nothing while already running.
     func readNewScreenshots() {
+        Task { await readAll() }
+    }
+
+    /// Returns when reading is finished, or at once if a read is already running.
+    func readAll() async {
         guard !running, PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { return }
         running = true
         let done = readScreenshots
-        Task {
+        do {
             defer { running = false; status = nil }
             let ids = await Task.detached(priority: .utility) { Self.unreadScreenshots(skipping: done) }.value
+            (readDone, readTotal) = (0, ids.count)
             guard !ids.isEmpty else { return }
             Diag.note("notes: reading \(ids.count) screenshots, claude=\(useClaude && hasKey)")
             var batch: [Shot] = []
             var finished = 0
             for id in ids {
-                // Only while the app is open: reading is heavy and iOS stops it in the background anyway.
-                guard UIApplication.shared.applicationState == .active else { break }
+                // In the background only as part of a clean-up run, which iOS lets carry on; otherwise iOS would stop it anyway.
+                guard UIApplication.shared.applicationState == .active || Cleanup.shared.inBackground, !Task.isCancelled else { break }
+                readDone = finished + batch.count
                 status = "Reading screenshots: \(finished + batch.count + 1) of \(ids.count)"
                 guard let shot = await Task.detached(priority: .utility, operation: { Self.readShot(id) }).value else { continue }
                 // Screenshots taken within ten minutes of each other usually belong together: one game, one article, one booking.
@@ -191,7 +202,7 @@ final class NotesStore: ObservableObject {
                 }
                 batch.append(shot)
             }
-            if !batch.isEmpty, UIApplication.shared.applicationState == .active { _ = await handle(batch) }
+            if !batch.isEmpty, UIApplication.shared.applicationState == .active || Cleanup.shared.inBackground { _ = await handle(batch) }
             save()
         }
     }

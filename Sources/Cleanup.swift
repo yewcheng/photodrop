@@ -1,11 +1,14 @@
 import AVKit
+import BackgroundTasks
 import Photos
 import SwiftUI
 import Vision
 
 /// Suggests clutter to delete: similar shots, screenshots already read into Notes, blurry photos,
 /// very short videos and unpicked burst frames.
-/// Everything runs on the phone, and only items already checksum-confirmed on the desktop are ever suggested.
+/// Everything runs on the phone, across the whole library. Anything not yet checksum-confirmed on the desktop is
+/// set aside and only becomes a suggestion once it is. Once started, a run carries on after the app is left (iOS 26),
+/// and its results are saved, so set-aside items move into suggestions by themselves as backups are confirmed.
 @MainActor
 final class Cleanup: ObservableObject {
     static let shared = Cleanup()
@@ -28,37 +31,185 @@ final class Cleanup: ObservableObject {
     @Published private(set) var status: String?
     @Published private(set) var running = false
     @Published private(set) var scanned = false
+    @Published private(set) var lastRun: Date?
+    /// Set when iOS lets the run carry on outside the app.
+    @Published private(set) var inBackground = false
     private(set) var sizes: [String: Int64] = [:]
+    private var task: Task<Void, Never>?
+    private var continued: AnyObject? // BGContinuedProcessingTask, untyped because stored properties can't be availability-gated
+    private var grace = UIBackgroundTaskIdentifier.invalid
+    private var steps = (done: Int64(0), total: Int64(1))
+    private var lastTitle = Date.distantPast
+
+    private struct Saved: Codable {
+        var similar: [[String]]
+        var screenshots: [String]
+        var shortVideos: [String]
+        var burstExtras: [String]
+        var blurry: [String]
+        var sharperFrames: [String: Double]
+        var sizes: [String: Int64]
+        var date: Date
+    }
+    private nonisolated static var savedURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("clutter.json")
+    }
+
+    private init() {
+        guard let saved = try? JSONDecoder().decode(Saved.self, from: Data(contentsOf: Self.savedURL)) else { return }
+        (similar, screenshots, shortVideos, burstExtras, blurry, sharperFrames, sizes) =
+            (saved.similar, saved.screenshots, saved.shortVideos, saved.burstExtras, saved.blurry, saved.sharperFrames, saved.sizes)
+        lastRun = saved.date
+        scanned = true
+    }
+
+    private func saveResults() {
+        let saved = Saved(similar: similar, screenshots: screenshots, shortVideos: shortVideos, burstExtras: burstExtras,
+                          blurry: blurry, sharperFrames: sharperFrames, sizes: sizes, date: lastRun ?? Date())
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(saved) { try? data.write(to: Self.savedURL, options: .atomic) }
+        }
+    }
+
+    // MARK: Suggestions vs set aside
+
+    /// Everything that looks like clutter, confirmed on the desktop or not. A similar set's keeper is never included.
+    var candidates: Set<String> {
+        Set(similar.flatMap { $0.dropFirst() } + screenshots + shortVideos + burstExtras + blurry)
+    }
+    /// Clutter still waiting to be sent or checked; it becomes a suggestion once confirmed on the desktop.
+    func setAside(_ backedUp: Set<String>) -> [String] { candidates.subtracting(backedUp).sorted() }
+    func ready(_ ids: [String], _ backedUp: Set<String>) -> [String] { ids.filter(backedUp.contains) }
+    /// Similar sets with their keeper first, holding only extras already confirmed on the desktop.
+    func readySimilar(_ backedUp: Set<String>) -> [[String]] {
+        similar.compactMap { group in
+            let kept = [group[0]] + group.dropFirst().filter(backedUp.contains)
+            return kept.count > 1 ? kept : nil
+        }
+    }
+
+    // MARK: Running
+
+    /// Battery is fine to use when asked: this only stops when the phone is low, unless it's plugged in.
+    private func pauseReason() -> String? {
+        if Task.isCancelled { return "Paused. Tap Look again to carry on where it stopped." }
+        let device = UIDevice.current
+        guard device.batteryState != .charging, device.batteryState != .full else { return nil }
+        if device.batteryLevel >= 0, device.batteryLevel < 0.2 { return "Paused to save battery (under 20%). Plug in or tap Look again to carry on." }
+        if ProcessInfo.processInfo.isLowPowerModeEnabled { return "Paused because Low Power Mode is on. Tap Look again to carry on anyway." }
+        return nil
+    }
+
+    func stop() { task?.cancel() }
 
     func scan(_ uploader: Uploader) {
         guard !running else { return }
         running = true
-        let backedUp = uploader.backedUp
         sizes = Dictionary(uploader.media.map { ($0.id, $0.size) }, uniquingKeysWith: { first, _ in first })
         let sizeSnapshot = sizes
-        let readScreenshots = NotesStore.shared.readScreenshots
-        Task {
-            status = "Sorting \(backedUp.count) backed-up items…"
-            let found = await Task.detached(priority: .utility) { Self.categorise(backedUp, readScreenshots: readScreenshots) }.value
-            (screenshots, shortVideos, burstExtras, similar) = (found.screenshots, found.shortVideos, found.bursts, [])
-            blurry = found.photos.filter { (sharpness[$0] ?? .infinity) < Self.blurLimit && sharperFrames[$0] == nil }
-            scanned = true
-            // Comparing pictures is the slow part, so it only runs on photos taken within a minute of each other, and only while charging.
-            for (index, run) in found.runs.enumerated() {
-                let battery = UIDevice.current.batteryState
-                guard battery == .charging || battery == .full else {
-                    status = "Paused after \(index) of \(found.runs.count) bursts of photos. Plug in the phone and tap Look again."
-                    running = false
-                    return
+        let everything = Set(uploader.media.map(\.id))
+        steps = (0, 1)
+        beginBackground()
+        task = Task {
+            defer { finish() }
+            // Screenshots are read into Notes first, so they can be suggested once their text is safe.
+            status = "Reading screenshots for notes…"
+            let ticker = Task {
+                while !Task.isCancelled {
+                    let notes = NotesStore.shared
+                    report(done: Int64(notes.readDone), total: Int64(max(notes.readTotal, 1)), "Reading screenshots: \(notes.readDone) of \(notes.readTotal)")
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
-                status = "Comparing photos: \(index) of \(found.runs.count)"
-                let groups = await Task.detached(priority: .utility) { Self.group(run, sizes: sizeSnapshot) }.value
-                similar += groups
             }
+            await NotesStore.shared.readAll()
+            ticker.cancel()
+            if let reason = pauseReason() { status = reason; return }
+
+            status = "Sorting \(everything.count) items…"
+            let readScreenshots = NotesStore.shared.readScreenshots
+            let found = await Task.detached(priority: .utility) { Self.categorise(everything, readScreenshots: readScreenshots) }.value
+            (screenshots, shortVideos, burstExtras) = (found.screenshots, found.shortVideos, found.bursts)
+            let keepBlurry = blurry.filter(Set(found.photos).contains)
+            lastRun = Date()
+            scanned = true
+            saveResults()
+
+            // Comparing pictures is the slow part, so it only runs on photos taken within a minute of each other.
+            var groups: [[String]] = []
+            for (index, run) in found.runs.enumerated() {
+                if let reason = pauseReason() { status = reason; return }
+                report(done: Int64(index), total: Int64(found.runs.count), "Comparing photos: \(index) of \(found.runs.count)")
+                groups += await Task.detached(priority: .utility) { Self.group(run, sizes: sizeSnapshot) }.value
+            }
+            similar = groups
+            blurry = keepBlurry
+            saveResults()
             await findBlurry(found.photos)
-            status = nil
-            running = false
+            saveResults()
+            if status == nil || status?.hasPrefix("Checking") == true { status = nil }
         }
+    }
+
+    private func finish() {
+        running = false
+        inBackground = false
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask { task.setTaskCompleted(success: true) }
+        #endif
+        continued = nil
+        if grace != .invalid { UIApplication.shared.endBackgroundTask(grace); grace = .invalid }
+    }
+
+    /// Asks iOS to keep the run going after the app is left, with progress on the Lock Screen and Dynamic Island.
+    private func beginBackground() {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            // Under the send prefix, which project.yml already permits; registered per run because iOS throws if an ID has no handler.
+            let id = "\(Uploader.sendTaskId).clean-\(UUID().uuidString)"
+            let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: nil) { task in
+                Task { @MainActor in Cleanup.shared.attach(task as! BGContinuedProcessingTask) }
+            }
+            if registered {
+                let request = BGContinuedProcessingTaskRequest(identifier: id, title: "Looking for clutter", subtitle: "Getting ready…")
+                request.strategy = .fail
+                do { try BGTaskScheduler.shared.submit(request) } catch { Diag.note("clutter: background refused \(error)") }
+            }
+        }
+        #endif
+        // Before iOS 26, about 30 seconds after leaving the app; the run then pauses and "Look again" carries on.
+        grace = UIApplication.shared.beginBackgroundTask {
+            Task { @MainActor in
+                let cleanup = Cleanup.shared
+                if cleanup.continued == nil { cleanup.task?.cancel() }
+                if cleanup.grace != .invalid { UIApplication.shared.endBackgroundTask(cleanup.grace); cleanup.grace = .invalid }
+            }
+        }
+    }
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private func attach(_ task: BGContinuedProcessingTask) {
+        guard running else { task.setTaskCompleted(success: true); return }
+        continued = task
+        inBackground = true
+        task.expirationHandler = { Task { @MainActor in Cleanup.shared.task?.cancel() } }
+        report(done: steps.done, total: steps.total, status ?? "Looking for clutter")
+    }
+    #endif
+
+    /// iOS ends a background run whose progress stops moving, so every step is reported.
+    private func report(done: Int64, total: Int64, _ text: String) {
+        steps = (done, max(total, 1))
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask {
+            task.progress.totalUnitCount = steps.total
+            task.progress.completedUnitCount = min(done, steps.total)
+            if Date().timeIntervalSince(lastTitle) > 1 {
+                lastTitle = Date()
+                task.updateTitle("Looking for clutter", subtitle: text)
+            }
+        }
+        #endif
     }
 
     /// Drops suggestions for items no longer on the phone.
@@ -69,6 +220,7 @@ final class Cleanup: ObservableObject {
         burstExtras = burstExtras.filter(onPhone.contains)
         blurry = blurry.filter(onPhone.contains)
         sharperFrames = sharperFrames.filter { onPhone.contains($0.key) }
+        saveResults()
     }
 
     // MARK: Blurry photos
@@ -82,20 +234,23 @@ final class Cleanup: ObservableObject {
     private func findBlurry(_ photos: [String]) async {
         let todo = photos.filter { sharpness[$0] == nil }
         for (index, id) in todo.enumerated() {
-            let battery = UIDevice.current.batteryState
-            guard battery == .charging || battery == .full else {
-                status = "Paused checking for blur after \(index) of \(todo.count) photos. Plug in the phone and tap Look again."
+            if let reason = pauseReason() {
+                status = reason
                 break
             }
             if index % 50 == 0 { status = "Checking for blur: \(index) of \(todo.count)" }
+            report(done: Int64(index), total: Int64(todo.count), "Checking for blur: \(index) of \(todo.count)")
             guard let score = await Task.detached(priority: .utility, operation: { Self.photoSharpness(id) }).value else { continue }
             sharpness[id] = score
             if index % 200 == 199 { saveSharpness() }
         }
         saveSharpness()
         var blurry: [String] = []
-        for id in photos {
-            guard let score = sharpness[id], score < Self.blurLimit else { continue }
+        let blurred = photos.filter { (sharpness[$0] ?? .infinity) < Self.blurLimit }
+        for (index, id) in blurred.enumerated() {
+            guard let score = sharpness[id] else { continue }
+            if pauseReason() != nil { break }
+            report(done: Int64(index), total: Int64(blurred.count), "Looking for sharper Live Photo frames: \(index) of \(blurred.count)")
             if sharperFrames[id] == nil, let frame = await Self.bestLiveFrame(id), frame.score >= max(Self.blurLimit, score * Self.frameGain) {
                 sharperFrames[id] = frame.time
             } else if sharperFrames[id] == nil {
@@ -233,7 +388,7 @@ final class Cleanup: ObservableObject {
         var runs: [[String]] = []
     }
 
-    private nonisolated static func categorise(_ backedUp: Set<String>, readScreenshots: Set<String>) -> Found {
+    private nonisolated static func categorise(_ library: Set<String>, readScreenshots: Set<String>) -> Found {
         let options = PHFetchOptions()
         options.includeAllBurstAssets = true
         options.includeHiddenAssets = false
@@ -243,7 +398,7 @@ final class Cleanup: ObservableObject {
         var lastDate: Date?
         PHAsset.fetchAssets(with: options).enumerateObjects { asset, _, _ in
             let id = asset.localIdentifier
-            guard backedUp.contains(id) else { return }
+            guard library.contains(id) else { return }
             if asset.mediaType == .video {
                 if asset.duration < 2 { found.shortVideos.append(id) }
                 return
@@ -340,11 +495,19 @@ struct CleanupTab: View {
                     }
                 }
                 Section {
-                    Button(cleanup.running ? "Looking…" : cleanup.scanned ? "Look again" : "Look for clutter") { cleanup.scan(uploader) }
-                        .disabled(cleanup.running || (uploader.deletablePhotos.isEmpty && uploader.deletableVideos.isEmpty))
-                    if let status = cleanup.status { Text(status).foregroundStyle(.secondary) }
+                    if cleanup.running {
+                        Button("Stop looking", role: .destructive) { cleanup.stop() }
+                    } else {
+                        Button(cleanup.scanned ? "Look again" : "Look for clutter") { cleanup.scan(uploader) }
+                            .disabled(uploader.media.isEmpty)
+                    }
+                    if let status = cleanup.status ?? notes.status { Text(status).foregroundStyle(.secondary) }
+                    if cleanup.inBackground { Text("Carries on if you leave the app. Progress shows on the Lock Screen.").font(.caption).foregroundStyle(.secondary) }
+                    if let last = cleanup.lastRun, !cleanup.running {
+                        Text("Last looked \(last.formatted(.relative(presentation: .named)))").font(.caption).foregroundStyle(.secondary)
+                    }
                 } footer: {
-                    Text("Only photos and videos already confirmed on the desktop are suggested, and you choose what goes. Comparing similar photos runs while the phone is charging.")
+                    Text("Looks through the whole library on battery too, pausing only when the battery is under 20% or Low Power Mode is on. It keeps going after you leave the app. Only items confirmed on the desktop are suggested, and you choose what goes.")
                 }
                 Section {
                     if uploader.confirming {
@@ -360,18 +523,35 @@ struct CleanupTab: View {
                     Text("These were already on the desktop before PhotoDrop, matched only by name and size. Checking compares checksums without sending anything again; matches can then be deleted. Keep PhotoDrop open while it runs.")
                 }
                 if cleanup.scanned {
+                    let backedUp = uploader.backedUp
+                    let aside = cleanup.setAside(backedUp)
+                    if !aside.isEmpty {
+                        let unsent = uploader.media.filter { aside.contains($0.id) && uploader.state(of: $0) == .pending }.map(\.id)
+                        Section {
+                            LabeledContent("Waiting to be sent", value: "\(unsent.count)")
+                            LabeledContent("Waiting for a checksum check", value: "\(aside.count - unsent.count)")
+                            if !unsent.isEmpty {
+                                Button("Send \(unsent.count) to the laptop now") { uploader.start(ids: Set(unsent)) }
+                                    .disabled(uploader.running)
+                            }
+                        } header: {
+                            Text("Set aside: \(aside.count) items")
+                        } footer: {
+                            Text("These look like clutter but aren't confirmed on the desktop yet. Each moves to Suggestions by itself once it's sent and its checksum matches; for photos already on the desktop before PhotoDrop, run the older-backups check above.")
+                        }
+                    }
                     Section("Suggestions") {
-                        link("Similar photos", "Best of each set is labelled", groups: cleanup.similar, grouped: true)
-                        link("Screenshots already read", "Anything worth keeping is in Notes", groups: [cleanup.screenshots], grouped: false)
-                        link("Blurry photos", "No sharper Live Photo frame", groups: [cleanup.blurry], grouped: false)
+                        link("Similar photos", "Best of each set is labelled", groups: cleanup.readySimilar(backedUp), grouped: true)
+                        link("Screenshots already read", "Anything worth keeping is in Notes", groups: [cleanup.ready(cleanup.screenshots, backedUp)], grouped: false)
+                        link("Blurry photos", "No sharper Live Photo frame", groups: [cleanup.ready(cleanup.blurry, backedUp)], grouped: false)
                         if !cleanup.sharperFrames.isEmpty {
                             Button(cleanup.savingFrames ? "Saving sharper frames…" : "Save sharper frames for \(cleanup.sharperFrames.count) blurry Live Photos") {
                                 cleanup.saveSharperFrames()
                             }
                             .disabled(cleanup.savingFrames)
                         }
-                        link("Videos under 2 seconds", "Usually accidental", groups: [cleanup.shortVideos], grouped: false)
-                        link("Unpicked burst photos", "The burst's chosen photo stays", groups: [cleanup.burstExtras], grouped: false)
+                        link("Videos under 2 seconds", "Usually accidental", groups: [cleanup.ready(cleanup.shortVideos, backedUp)], grouped: false)
+                        link("Unpicked burst photos", "The burst's chosen photo stays", groups: [cleanup.ready(cleanup.burstExtras, backedUp)], grouped: false)
                     }
                 }
                 if let message = uploader.deleteMessage {
