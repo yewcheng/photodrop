@@ -138,6 +138,13 @@ final class NotesStore: ObservableObject {
         useClaude = UserDefaults.standard.bool(forKey: "notesUseClaude")
         notes = (try? JSONDecoder().decode([Note].self, from: Data(contentsOf: Self.notesURL))) ?? []
         read = (try? JSONDecoder().decode([String: ReadMark].self, from: Data(contentsOf: Self.readURL))) ?? [:]
+        // Version 1 merged most screenshots into one note and kept status-bar text and card numbers: start again once.
+        if UserDefaults.standard.integer(forKey: "notesVersion") < 2 {
+            let files = (try? FileManager.default.contentsOfDirectory(at: Self.folder, includingPropertiesForKeys: nil)) ?? []
+            for file in files { try? FileManager.default.removeItem(at: file) }
+            (notes, read) = ([], [:])
+            UserDefaults.standard.set(2, forKey: "notesVersion")
+        }
     }
 
     private func save() {
@@ -220,12 +227,19 @@ final class NotesStore: ObservableObject {
         var reader = Reader.rules
         let existing = notes.filter { !$0.done }.sorted { $0.updated > $1.updated }
         if bestReader == .apple {
-            status = "Making notes on this phone from \(batch.count) screenshot\(batch.count == 1 ? "" : "s")…"
-            if let found = await AppleReader.read(batch, existing: existing.prefix(25).map { ($0.id, $0.kind, $0.title) }) {
-                findings = found
-                reader = .apple
-            } else {
-                findings = rulesFindings(batch) // the model declined or ran out of room; the rules still keep something
+            // One screenshot at a time: the small on-device model lumps a batch together, and merging is decided here by shared words.
+            findings = []
+            reader = .apple
+            for index in batch.indices {
+                status = "Making notes on this phone…"
+                if let found = await AppleReader.read(batch[index]) {
+                    findings += found.map { var finding = $0; finding.shots = [index]; return finding }
+                } else {
+                    // The model declined or failed; the rules still keep something.
+                    findings += Self.classify(batch[index].lines).map {
+                        [Finding(kind: $0.kind, title: $0.title, summary: nil, points: $0.points, facts: [], due: nil, shots: [index], mergeInto: nil)]
+                    } ?? []
+                }
             }
         } else if useClaude, let key = Keychain.read(Keychain.claudeKey) {
             status = "Asking Claude about \(batch.count) screenshot\(batch.count == 1 ? "" : "s")…"
@@ -241,7 +255,7 @@ final class NotesStore: ObservableObject {
         } else {
             findings = rulesFindings(batch)
         }
-        absorb(findings, from: batch, by: reader)
+        absorb(findings.map(Self.cleaned), from: batch, by: reader)
         save()
         return true
     }
@@ -283,6 +297,8 @@ final class NotesStore: ObservableObject {
             request.usesLanguageCorrection = true
             try? VNImageRequestHandler(cgImage: cgImage).perform([request])
             let lines = (request.results ?? [])
+                // Clock, carrier and battery along the top, and the home indicator strip at the bottom, say nothing about the screenshot.
+                .filter { $0.boundingBox.midY < 0.955 && $0.boundingBox.midY > 0.02 }
                 .sorted { $0.boundingBox.midY > $1.boundingBox.midY } // top of the screen first
                 .compactMap { $0.topCandidates(1).first?.string }
             // About 1100 px on the long side: enough for Claude to read small print, small enough to keep.
@@ -349,6 +365,50 @@ final class NotesStore: ObservableObject {
         return (kind, String(title.prefix(90)), Array(points.prefix(6)).map { String($0.prefix(200)) })
     }
 
+    // MARK: Cleaning what readers return
+
+    /// Phone status and screen furniture a reader sometimes mistakes for details.
+    private nonisolated static let junkLabels: Set<String> = ["percentage", "battery", "carrier", "signal", "wifi", "wi-fi", "network", "time last seen", "last seen"]
+    private nonisolated static let secretLabels = ["card", "security", "cvv", "cvc", "pin", "password", "passcode", "otp", "one-time", "account number"]
+
+    /// Keeps only the last four digits, e.g. "•••• 9010".
+    nonisolated static func masked(_ value: String) -> String {
+        let digits = value.filter(\.isNumber)
+        guard digits.count > 4 else { return "••••" }
+        return "•••• " + String(digits.suffix(4))
+    }
+
+    /// Long runs of digits that look like card numbers (13 to 19 digits, spaces or dashes allowed).
+    nonisolated static func maskCardNumbers(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "(?:\\d[ -]?){12,18}\\d") else { return text }
+        var result = text
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let range = Range(match.range, in: result) else { continue }
+            result.replaceSubrange(range, with: masked(String(result[range])))
+        }
+        return result
+    }
+
+    private nonisolated static func cleaned(_ finding: Finding) -> Finding {
+        var finding = finding
+        finding.facts = finding.facts.compactMap { fact in
+            let label = fact.label.lowercased().trimmingCharacters(in: .whitespaces)
+            if junkLabels.contains(label) || fact.value.trimmingCharacters(in: .whitespaces).isEmpty { return nil }
+            if secretLabels.contains(where: label.contains) { return NoteFact(label: fact.label, value: masked(fact.value)) }
+            return NoteFact(label: fact.label, value: maskCardNumbers(fact.value))
+        }
+        var seen = Set<String>()
+        finding.points = finding.points.map(maskCardNumbers).filter { point in
+            let key = point.lowercased()
+            // Bare numbers, handles and times are copied screen text, not points.
+            guard point.split(separator: " ").count >= 3, seen.insert(key).inserted else { return false }
+            return true
+        }
+        finding.title = maskCardNumbers(finding.title)
+        finding.summary = finding.summary.map(maskCardNumbers)
+        return finding
+    }
+
     // MARK: Merging
 
     private nonisolated static let stopWords: Set<String> = [
@@ -383,16 +443,16 @@ final class NotesStore: ObservableObject {
                     let name = UUID().uuidString + ".jpg"
                     if (try? jpeg.write(to: Self.fileURL(name), options: .atomic)) != nil { thumb = name }
                 }
-                return NoteSource(assetId: shot.assetId, taken: shot.taken, text: String(shot.text.prefix(4000)), thumb: thumb)
+                return NoteSource(assetId: shot.assetId, taken: shot.taken, text: Self.maskCardNumbers(String(shot.text.prefix(4000))), thumb: thumb)
             }
             let incoming = Self.keywords(([finding.title, finding.summary ?? ""] + finding.points).joined(separator: " "))
-            // A model names the note to merge into; the rules pick the closest note by shared words.
-            // shortcut: one fixed overlap threshold, tuned by eye.
+            // Claude names the note to merge into; otherwise the closest open note of the same kind by shared words.
+            // shortcut: one fixed overlap threshold, tuned by eye; high so unrelated screenshots stay apart.
             let index = finding.mergeInto.flatMap { id in notes.firstIndex { $0.id == id } }
-                ?? (reader != .rules ? nil : notes.indices
+                ?? (reader == .claude ? nil : notes.indices
                     .filter { notes[$0].kind == finding.kind && !notes[$0].done }
                     .map { ($0, Self.similarity(incoming, words(notes[$0]))) }
-                    .filter { $0.1 >= 0.3 }
+                    .filter { $0.1 >= 0.4 }
                     .max { $0.1 < $1.1 }?.0)
             let noteId: UUID
             if let index {
@@ -530,7 +590,9 @@ private enum ClaudeReader {
     - summary: one or two sentences on what this is and why it matters.
     - points: the key points, rewritten to stand alone, not copied screen text. Leave out ads, menus and UI.
     - facts: exact details someone would otherwise need the screenshot for: dates, times, prices, amounts, addresses, \
-    booking or order numbers, phone numbers, links, names. Copy these values exactly.
+    booking or order numbers, phone numbers, links, names. Copy these values exactly. Never copy the phone's own status \
+    bar (clock, battery, carrier, signal) or ads. Never copy a full card number, security code, CVV, PIN or password: \
+    give only the last four digits.
     - due: the deadline or event date as written, or "" if none.
     - screenshots: the numbers of the screenshots it came from. Screenshots of the same thing go in one item.
     - merge_into: if it continues one of the existing notes listed, that note's id; otherwise "".
@@ -694,11 +756,11 @@ private enum AppleReader {
         return "Apple Intelligence needs iOS 26."
     }
 
-    /// Nil when the model can't help with this batch (declined, out of room, or unavailable).
-    static func read(_ batch: [Shot], existing: [(UUID, NoteKind, String)]) async -> [Finding]? {
+    /// Nil when the model can't help with this screenshot (declined, out of room, or unavailable).
+    static func read(_ shot: Shot) async -> [Finding]? {
         #if canImport(FoundationModels)
         if #available(iOS 26, *), available {
-            return await AppleModel.read(batch, existing: existing)
+            return await AppleModel.read(shot)
         }
         #endif
         return nil
@@ -717,65 +779,51 @@ private enum AppleModel {
     }
 
     @Generable
-    struct Item {
+    struct Reading {
+        @Guide(description: "False if the screenshot has nothing worth keeping: a home screen, a game or app screen with no lasting information, an accidental capture")
+        var worthKeeping: Bool
         @Guide(description: "One of: task, event, idea, info, game")
         var kind: String
-        @Guide(description: "A short, specific note title")
+        @Guide(description: "A short, specific note title, like Renew passport or Sourdough recipe")
         var title: String
         @Guide(description: "One sentence on what this is and why it matters")
         var summary: String
-        @Guide(description: "Key points rewritten to stand alone; no ads, menus or screen furniture", .maximumCount(6))
+        @Guide(description: "Up to four key points, each a full sentence that stands alone. Not copied screen text, not repeating the details", .maximumCount(4))
         var points: [String]
-        @Guide(description: "Exact details: dates, times, prices, addresses, codes, phone numbers, links, names", .maximumCount(8))
+        @Guide(description: "Exact details someone would need later: dates, prices, addresses, booking or order numbers, phone numbers, links, names", .maximumCount(6))
         var facts: [Fact]
         @Guide(description: "Deadline or event date as written, or empty")
         var due: String
-        @Guide(description: "Numbers of the screenshots this came from")
-        var screenshots: [Int]
-        @Guide(description: "Number of the existing note this continues, or -1")
-        var mergeInto: Int
-    }
-
-    @Generable
-    struct Result {
-        var items: [Item]
-        @Guide(description: "Numbers of screenshots with nothing worth keeping")
-        var skip: [Int]
     }
 
     static let instructions = """
-    You turn phone screenshots into notes so the screenshots can be deleted. Each screenshot was taken to come back to later. \
+    You turn one phone screenshot into a note, so the screenshot can be deleted. You get the text the phone read from it. \
+    Work out what the screenshot is mainly about and why someone kept it; describe only that one thing. \
     Kinds: task (something to do, with any deadline), event (something at a time and place), idea (something to try, make, \
-    learn, buy or visit), info (information worth keeping), game (moments from a game; one item per game). \
-    Screenshots about the same thing go in one item. Copy exact details into facts. \
-    If an item continues an existing note, give that note's number in mergeInto. \
-    Put screenshots with nothing worth keeping in skip. Every screenshot number goes in one item or in skip.
+    learn, buy or visit), info (information worth keeping), game (a moment from a game). \
+    Ignore the phone's status bar (clock, battery, carrier), ads, menus and buttons. \
+    Never copy a full card number, security code, CVV, PIN or password; give only the last four digits. \
+    If there is nothing worth keeping, set worthKeeping to false.
     """
 
-    static func read(_ batch: [Shot], existing: [(UUID, NoteKind, String)]) async -> [Finding]? {
-        // The on-device model has a small context: keep each screenshot's text short.
-        let perShot = max(300, 2400 / max(batch.count, 1))
-        var prompt = batch.enumerated().map { index, shot in
-            "Screenshot \(index):\n\(shot.text.isEmpty ? "(no text)" : String(shot.text.prefix(perShot)))"
-        }.joined(separator: "\n\n")
-        if !existing.isEmpty {
-            prompt += "\n\nExisting notes:\n" + existing.enumerated().map { "\($0.offset): [\($0.element.1.rawValue)] \($0.element.2)" }.joined(separator: "\n")
-        }
+    static func read(_ shot: Shot) async -> [Finding]? {
+        let text = shot.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return [] }
         do {
             let session = LanguageModelSession(instructions: instructions)
-            let result = try await session.respond(to: prompt, generating: Result.self).content
-            return result.items.map { item in
-                Finding(
-                    kind: NoteKind(rawValue: item.kind.lowercased()) ?? .info,
-                    title: String(item.title.prefix(120)),
-                    summary: item.summary.isEmpty ? nil : item.summary,
-                    points: item.points,
-                    facts: item.facts.filter { !$0.value.isEmpty }.map { NoteFact(label: $0.label, value: $0.value) },
-                    due: item.due.isEmpty ? nil : item.due,
-                    shots: item.screenshots,
-                    mergeInto: existing.indices.contains(item.mergeInto) ? existing[item.mergeInto].0 : nil
-                )
-            }
+            // The on-device model has a small context: the first 2,500 characters carry what a screenshot is about.
+            let reading = try await session.respond(to: "Screenshot text:\n" + String(text.prefix(2500)), generating: Reading.self).content
+            guard reading.worthKeeping else { return [] }
+            return [Finding(
+                kind: NoteKind(rawValue: reading.kind.lowercased()) ?? .info,
+                title: String(reading.title.prefix(120)),
+                summary: reading.summary.isEmpty ? nil : reading.summary,
+                points: reading.points,
+                facts: reading.facts.map { NoteFact(label: $0.label, value: $0.value) },
+                due: reading.due.isEmpty ? nil : reading.due,
+                shots: [0],
+                mergeInto: nil
+            )]
         } catch {
             Diag.note("notes: apple model failed: \(error)")
             return nil
