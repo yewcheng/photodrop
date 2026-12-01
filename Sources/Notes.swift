@@ -140,8 +140,10 @@ final class NotesStore: ObservableObject {
         read = (try? JSONDecoder().decode([String: ReadMark].self, from: Data(contentsOf: Self.readURL))) ?? [:]
         // Version 1 merged most screenshots into one note and kept status-bar text and card numbers: start again once.
         if UserDefaults.standard.integer(forKey: "notesVersion") < 2 {
-            let files = (try? FileManager.default.contentsOfDirectory(at: Self.folder, includingPropertiesForKeys: nil)) ?? []
-            for file in files { try? FileManager.default.removeItem(at: file) }
+            // Moved aside in one step, then deleted off the main thread: thousands of old copies made the first launch hang.
+            let old = Self.folder.deletingLastPathComponent().appendingPathComponent("Notes-old-\(UUID().uuidString)")
+            try? FileManager.default.moveItem(at: Self.folder, to: old)
+            Task.detached(priority: .background) { try? FileManager.default.removeItem(at: old) }
             (notes, read) = ([], [:])
             UserDefaults.standard.set(2, forKey: "notesVersion")
         }

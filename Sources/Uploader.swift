@@ -83,6 +83,8 @@ final class Uploader: ObservableObject {
     @Published private(set) var monthStats: [String: [MediaState: Int]] = [:]
     @Published private(set) var deletablePhotos: [String] = []
     @Published private(set) var deletableVideos: [String] = []
+    /// Items not on the laptop or desktop yet, worked out with the counts so screens don't have to.
+    private(set) var pendingIds = Set<String>()
     @Published private(set) var phoneFreeBytes: Int64?
     @Published private(set) var albums: [AlbumInfo] = []
     @Published var showDeletePrompt = false
@@ -280,24 +282,26 @@ final class Uploader: ObservableObject {
             .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage
         Task {
-            let result = await Task.detached(priority: .utility) { () -> ([MediaState: Int], [String: [MediaState: Int]], [String], [String]) in
+            let result = await Task.detached(priority: .utility) { () -> ([MediaState: Int], [String: [MediaState: Int]], [String], [String], Set<String>) in
                 var counts: [MediaState: Int] = [:]
+                var pending = Set<String>()
                 var months: [String: [MediaState: Int]] = [:]
                 var photos: [String] = []
                 var videos: [String] = []
                 for item in items {
                     let state = Self.state(keys: item.keys, desktop: desktop, laptop: laptop)
                     counts[state, default: 0] += 1
+                    if state == .pending { pending.insert(item.id) }
                     months[item.month, default: [:]][state, default: 0] += 1
                     // Only a checksum match counts here. A name and size match with the old archive isn't proof enough to delete.
                     if item.keys.allSatisfy({ $0.map(verified.contains) == true }) {
                         if item.isVideo { videos.append(item.id) } else { photos.append(item.id) }
                     }
                 }
-                return (counts, months, photos, videos)
+                return (counts, months, photos, videos, pending)
             }.value
             guard generation == countGeneration else { return }
-            (counts, monthStats, deletablePhotos, deletableVideos) = result
+            (counts, monthStats, deletablePhotos, deletableVideos, pendingIds) = result
             offerDeleteIfNew()
         }
     }
