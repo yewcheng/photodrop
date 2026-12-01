@@ -64,6 +64,7 @@ final class Cleanup: ObservableObject {
     }
 
     private func saveResults() {
+        refreshSummary(Uploader.shared)
         let saved = Saved(similar: similar, screenshots: screenshots, shortVideos: shortVideos, burstExtras: burstExtras,
                           blurry: blurry, sharperFrames: sharperFrames, sizes: sizes, date: lastRun ?? Date())
         Task.detached(priority: .utility) {
@@ -77,14 +78,45 @@ final class Cleanup: ObservableObject {
     var candidates: Set<String> {
         Set(similar.flatMap { $0.dropFirst() } + screenshots + shortVideos + burstExtras + blurry)
     }
-    /// Clutter still waiting to be sent or checked; it becomes a suggestion once confirmed on the desktop.
-    func setAside(_ backedUp: Set<String>) -> [String] { candidates.subtracting(backedUp).sorted() }
-    func ready(_ ids: [String], _ backedUp: Set<String>) -> [String] { ids.filter(backedUp.contains) }
-    /// Similar sets with their keeper first, holding only extras already confirmed on the desktop.
-    func readySimilar(_ backedUp: Set<String>) -> [[String]] {
-        similar.compactMap { group in
-            let kept = [group[0]] + group.dropFirst().filter(backedUp.contains)
-            return kept.count > 1 ? kept : nil
+    /// What the screen shows, worked out off the main thread: across ~100,000 items, doing this on every
+    /// redraw froze the app until iOS closed it.
+    struct Summary: Sendable {
+        var similar: [[String]] = []
+        var screenshots: [String] = []
+        var blurry: [String] = []
+        var shortVideos: [String] = []
+        var bursts: [String] = []
+        /// Clutter still waiting to be sent or checked; it becomes a suggestion once confirmed on the desktop.
+        var asideCount = 0
+        var unsent: [String] = []
+    }
+    @Published private(set) var summary = Summary()
+    private var summaryGeneration = 0
+
+    /// Call when the scan results or the backup state change.
+    func refreshSummary(_ uploader: Uploader) {
+        summaryGeneration += 1
+        let generation = summaryGeneration
+        let backedUp = uploader.backedUp
+        let pending = uploader.pendingIds
+        let (similar, screenshots, blurry, shortVideos, bursts, candidates) = (similar, screenshots, blurry, shortVideos, burstExtras, candidates)
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> Summary in
+                let aside = candidates.subtracting(backedUp)
+                return Summary(
+                    similar: similar.compactMap { group in
+                        let kept = [group[0]] + group.dropFirst().filter(backedUp.contains)
+                        return kept.count > 1 ? kept : nil
+                    },
+                    screenshots: screenshots.filter(backedUp.contains),
+                    blurry: blurry.filter(backedUp.contains),
+                    shortVideos: shortVideos.filter(backedUp.contains),
+                    bursts: bursts.filter(backedUp.contains),
+                    asideCount: aside.count,
+                    unsent: aside.filter(pending.contains).sorted()
+                )
+            }.value
+            if generation == summaryGeneration { summary = result }
         }
     }
 
@@ -523,35 +555,34 @@ struct CleanupTab: View {
                     Text("These were already on the desktop before PhotoDrop, matched only by name and size. Checking compares checksums without sending anything again; matches can then be deleted. Keep PhotoDrop open while it runs.")
                 }
                 if cleanup.scanned {
-                    let backedUp = uploader.backedUp
-                    let aside = cleanup.setAside(backedUp)
-                    if !aside.isEmpty {
-                        let unsent = uploader.media.filter { aside.contains($0.id) && uploader.state(of: $0) == .pending }.map(\.id)
+                    let summary = cleanup.summary
+                    let unsent = summary.unsent
+                    if summary.asideCount > 0 {
                         Section {
                             LabeledContent("Waiting to be sent", value: "\(unsent.count)")
-                            LabeledContent("Waiting for a checksum check", value: "\(aside.count - unsent.count)")
+                            LabeledContent("Waiting for a checksum check", value: "\(summary.asideCount - unsent.count)")
                             if !unsent.isEmpty {
                                 Button("Send \(unsent.count) to the laptop now") { uploader.start(ids: Set(unsent)) }
                                     .disabled(uploader.running)
                             }
                         } header: {
-                            Text("Set aside: \(aside.count) items")
+                            Text("Set aside: \(summary.asideCount) items")
                         } footer: {
                             Text("These look like clutter but aren't confirmed on the desktop yet. Each moves to Suggestions by itself once it's sent and its checksum matches; for photos already on the desktop before PhotoDrop, run the older-backups check above.")
                         }
                     }
                     Section("Suggestions") {
-                        link("Similar photos", "Best of each set is labelled", groups: cleanup.readySimilar(backedUp), grouped: true)
-                        link("Screenshots already read", "Anything worth keeping is in Notes", groups: [cleanup.ready(cleanup.screenshots, backedUp)], grouped: false)
-                        link("Blurry photos", "No sharper Live Photo frame", groups: [cleanup.ready(cleanup.blurry, backedUp)], grouped: false)
+                        link("Similar photos", "Best of each set is labelled", groups: summary.similar, grouped: true)
+                        link("Screenshots already read", "Anything worth keeping is in Notes", groups: [summary.screenshots], grouped: false)
+                        link("Blurry photos", "No sharper Live Photo frame", groups: [summary.blurry], grouped: false)
                         if !cleanup.sharperFrames.isEmpty {
                             Button(cleanup.savingFrames ? "Saving sharper frames…" : "Save sharper frames for \(cleanup.sharperFrames.count) blurry Live Photos") {
                                 cleanup.saveSharperFrames()
                             }
                             .disabled(cleanup.savingFrames)
                         }
-                        link("Videos under 2 seconds", "Usually accidental", groups: [cleanup.ready(cleanup.shortVideos, backedUp)], grouped: false)
-                        link("Unpicked burst photos", "The burst's chosen photo stays", groups: [cleanup.ready(cleanup.burstExtras, backedUp)], grouped: false)
+                        link("Videos under 2 seconds", "Usually accidental", groups: [summary.shortVideos], grouped: false)
+                        link("Unpicked burst photos", "The burst's chosen photo stays", groups: [summary.bursts], grouped: false)
                     }
                 }
                 if let message = uploader.deleteMessage {
@@ -559,6 +590,8 @@ struct CleanupTab: View {
                 }
             }
             .navigationTitle("Clean up")
+            .onAppear { cleanup.refreshSummary(uploader) }
+            .onChange(of: uploader.counts) { _ in cleanup.refreshSummary(uploader) }
         }
     }
 
