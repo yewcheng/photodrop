@@ -1,0 +1,1016 @@
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
+import Photos
+import Security
+import SwiftUI
+import UIKit
+import Vision
+
+/// What a screenshot was kept for.
+enum NoteKind: String, Codable, CaseIterable, Sendable {
+    case task, event, idea, info, game
+
+    var title: String {
+        switch self {
+        case .task: return "Tasks"
+        case .event: return "Events"
+        case .idea: return "Ideas"
+        case .info: return "Info"
+        case .game: return "Games"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .task: return "checkmark.circle"
+        case .event: return "calendar"
+        case .idea: return "lightbulb"
+        case .info: return "doc.text"
+        case .game: return "gamecontroller"
+        }
+    }
+}
+
+/// One screenshot a note came from, kept so it can be looked at again after the screenshot is deleted.
+struct NoteSource: Codable, Identifiable, Sendable {
+    var id: String { assetId }
+    let assetId: String
+    let taken: Date?
+    /// All the text read from the screenshot.
+    let text: String
+    /// File name of a smaller copy of the screenshot in the notes folder.
+    let thumb: String?
+}
+
+struct NoteFact: Codable, Hashable, Sendable {
+    var label: String
+    var value: String
+}
+
+/// What was worth keeping from one or more screenshots on the same subject.
+struct Note: Codable, Identifiable, Sendable {
+    let id: UUID
+    var kind: NoteKind
+    var title: String
+    var summary: String? = nil
+    var points: [String]
+    /// The important details, pulled out: prices, addresses, codes, times, names.
+    var facts: [NoteFact]? = nil
+    var due: String? = nil
+    var sources: [NoteSource]
+    var updated: Date
+    var done = false
+    /// File name of a montage of a game's screenshots.
+    var montage: String? = nil
+}
+
+/// What read a screenshot, best last.
+enum Reader: String, Codable, Comparable, Sendable {
+    case rules, apple, claude
+    static func < (a: Reader, b: Reader) -> Bool { order(a) < order(b) }
+    private static func order(_ r: Reader) -> Int { r == .rules ? 0 : r == .apple ? 1 : 2 }
+}
+
+/// How a screenshot was read: which note it went into (nil when nothing was worth keeping), and by what.
+struct ReadMark: Codable, Sendable {
+    var note: UUID?
+    var by: Reader
+}
+
+/// A screenshot after its text has been read on the phone.
+private struct Shot: Sendable {
+    let assetId: String
+    let taken: Date?
+    let lines: [String]
+    var text: String { lines.joined(separator: "\n") }
+    /// A smaller JPEG, sent to Claude and kept as the note's copy.
+    let jpeg: Data?
+}
+
+/// One note-to-be, from Claude or from the on-device rules.
+private struct Finding: Sendable {
+    var kind: NoteKind
+    var title: String
+    var summary: String?
+    var points: [String]
+    var facts: [NoteFact]
+    var due: String?
+    /// Indexes into the batch of screenshots.
+    var shots: [Int]
+    var mergeInto: UUID?
+}
+
+/// Reads screenshots and keeps what's worth coming back to as notes: tasks, events, ideas, information and game moments.
+/// Text is always read on the phone first. Then, best available first: Claude (only with an API key the owner adds),
+/// Apple's free on-device model (iOS 26 with Apple Intelligence), or built-in keyword rules.
+/// A screenshot that has been read can then be suggested for deletion.
+@MainActor
+final class NotesStore: ObservableObject {
+    static let shared = NotesStore()
+
+    @Published private(set) var notes: [Note] = []
+    @Published private(set) var status: String?
+    @Published private(set) var running = false
+    @Published private(set) var lastError: String?
+    @Published var useClaude: Bool { didSet { UserDefaults.standard.set(useClaude, forKey: "notesUseClaude") } }
+    @Published private(set) var hasKey = Keychain.read(Keychain.claudeKey) != nil
+    private(set) var read: [String: ReadMark] = [:]
+
+    var readScreenshots: Set<String> { Set(read.keys) }
+    /// The best reader this phone can use right now.
+    var bestReader: Reader {
+        if useClaude && hasKey { return .claude }
+        return AppleReader.available ? .apple : .rules
+    }
+    /// Screenshots read by something weaker than what's available now.
+    var rereadableCount: Int { let best = bestReader; return read.values.filter { $0.by < best }.count }
+
+    private nonisolated static var folder: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Notes")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    private nonisolated static var notesURL: URL { folder.appendingPathComponent("notes.json") }
+    private nonisolated static var readURL: URL { folder.appendingPathComponent("read.json") }
+    nonisolated static func fileURL(_ name: String) -> URL { folder.appendingPathComponent(name) }
+
+    private init() {
+        useClaude = UserDefaults.standard.bool(forKey: "notesUseClaude")
+        notes = (try? JSONDecoder().decode([Note].self, from: Data(contentsOf: Self.notesURL))) ?? []
+        read = (try? JSONDecoder().decode([String: ReadMark].self, from: Data(contentsOf: Self.readURL))) ?? [:]
+    }
+
+    private func save() {
+        let (notes, read) = (notes, read)
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(notes) { try? data.write(to: Self.notesURL, options: .atomic) }
+            if let data = try? JSONEncoder().encode(read) { try? data.write(to: Self.readURL, options: .atomic) }
+        }
+    }
+
+    func setKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { Keychain.delete(Keychain.claudeKey) } else { Keychain.write(Keychain.claudeKey, trimmed) }
+        hasKey = !trimmed.isEmpty
+        if hasKey { useClaude = true }
+        lastError = nil
+    }
+
+    /// Lets the best available reader look again at screenshots a weaker one read. Notes made from them are kept.
+    func reread() {
+        let best = bestReader
+        read = read.filter { $0.value.by >= best }
+        save()
+        readNewScreenshots()
+    }
+
+    // MARK: Reading screenshots
+
+    /// Reads any screenshots not read before. Safe to call often: it does nothing while already running.
+    func readNewScreenshots() {
+        guard !running, PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { return }
+        running = true
+        let done = readScreenshots
+        Task {
+            defer { running = false; status = nil }
+            let ids = await Task.detached(priority: .utility) { Self.unreadScreenshots(skipping: done) }.value
+            guard !ids.isEmpty else { return }
+            Diag.note("notes: reading \(ids.count) screenshots, claude=\(useClaude && hasKey)")
+            var batch: [Shot] = []
+            var finished = 0
+            for id in ids {
+                // Only while the app is open: reading is heavy and iOS stops it in the background anyway.
+                guard UIApplication.shared.applicationState == .active else { break }
+                status = "Reading screenshots: \(finished + batch.count + 1) of \(ids.count)"
+                guard let shot = await Task.detached(priority: .utility, operation: { Self.readShot(id) }).value else { continue }
+                // Screenshots taken within ten minutes of each other usually belong together: one game, one article, one booking.
+                if let last = batch.last, batch.count >= Self.batchSize || !Self.together(last.taken, shot.taken) {
+                    guard await handle(batch) else { break }
+                    finished += batch.count
+                    batch = []
+                }
+                batch.append(shot)
+            }
+            if !batch.isEmpty, UIApplication.shared.applicationState == .active { _ = await handle(batch) }
+            save()
+        }
+    }
+
+    private nonisolated static let batchSize = 6
+
+    private nonisolated static func together(_ a: Date?, _ b: Date?) -> Bool {
+        guard let a, let b else { return false }
+        return abs(b.timeIntervalSince(a)) <= 600
+    }
+
+    /// False when reading should stop for now (e.g. Claude couldn't be reached), so the batch is tried again next time.
+    private func handle(_ batch: [Shot]) async -> Bool {
+        var findings: [Finding]
+        var reader = Reader.rules
+        let existing = notes.filter { !$0.done }.sorted { $0.updated > $1.updated }
+        if bestReader == .apple {
+            status = "Making notes on this phone from \(batch.count) screenshot\(batch.count == 1 ? "" : "s")…"
+            if let found = await AppleReader.read(batch, existing: existing.prefix(25).map { ($0.id, $0.kind, $0.title) }) {
+                findings = found
+                reader = .apple
+            } else {
+                findings = rulesFindings(batch) // the model declined or ran out of room; the rules still keep something
+            }
+        } else if useClaude, let key = Keychain.read(Keychain.claudeKey) {
+            status = "Asking Claude about \(batch.count) screenshot\(batch.count == 1 ? "" : "s")…"
+            do {
+                findings = try await ClaudeReader.read(batch, existing: existing.prefix(60).map { ($0.id, $0.kind, $0.title) }, key: key)
+                reader = .claude
+                lastError = nil
+            } catch {
+                lastError = error.localizedDescription
+                Diag.note("notes: claude failed: \(error.localizedDescription)")
+                return false
+            }
+        } else {
+            findings = rulesFindings(batch)
+        }
+        absorb(findings, from: batch, by: reader)
+        save()
+        return true
+    }
+
+    private func rulesFindings(_ batch: [Shot]) -> [Finding] {
+        batch.indices.compactMap { index in
+            Self.classify(batch[index].lines).map {
+                Finding(kind: $0.kind, title: $0.title, summary: nil, points: $0.points, facts: [], due: nil, shots: [index], mergeInto: nil)
+            }
+        }
+    }
+
+    private nonisolated static func unreadScreenshots(skipping done: Set<String>) -> [String] {
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "(mediaSubtypes & %d) != 0", PHAssetMediaSubtype.photoScreenshot.rawValue)
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)] // oldest first, so merged notes grow in order
+        var ids: [String] = []
+        PHAsset.fetchAssets(with: .image, options: options).enumerateObjects { asset, _, _ in
+            if !done.contains(asset.localIdentifier) { ids.append(asset.localIdentifier) }
+        }
+        return ids
+    }
+
+    /// Nil when the screenshot can't be loaded right now (e.g. only in iCloud); it is tried again next time.
+    private nonisolated static func readShot(_ id: String) -> Shot? {
+        autoreleasepool {
+            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
+            let options = PHImageRequestOptions()
+            options.isSynchronous = true
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = false
+            var image: UIImage?
+            PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 2000, height: 2000), contentMode: .aspectFit, options: options) { result, _ in
+                image = result
+            }
+            guard let image, let cgImage = image.cgImage else { return nil }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            try? VNImageRequestHandler(cgImage: cgImage).perform([request])
+            let lines = (request.results ?? [])
+                .sorted { $0.boundingBox.midY > $1.boundingBox.midY } // top of the screen first
+                .compactMap { $0.topCandidates(1).first?.string }
+            // About 1100 px on the long side: enough for Claude to read small print, small enough to keep.
+            let scale = min(1, 1100 / max(image.size.width, image.size.height))
+            let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+            let jpeg = UIGraphicsImageRenderer(size: size).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+                .jpegData(compressionQuality: 0.7)
+            return Shot(assetId: id, taken: asset.creationDate, lines: lines, jpeg: jpeg)
+        }
+    }
+
+    // MARK: Built-in rules, used without a Claude key
+
+    private nonisolated static let taskWords = [
+        "todo", "to do", "to-do", "remind", "reminder", "deadline", "due", "by tomorrow", "buy", "pay", "call", "book",
+        "submit", "renew", "register", "sign up", "appointment", "reservation", "booking", "confirmation",
+        "rsvp", "follow up", "don't forget", "pick up", "collect", "return by", "expires", "schedule",
+    ]
+    private nonisolated static let eventWords = ["event", "concert", "tickets", "doors open", "venue", "meeting", "flight", "check-in", "boarding"]
+    private nonisolated static let ideaWords = [
+        "idea", "what if", "could ", "should try", "try ", "tip", "tips", "how to", "recipe", "inspiration", "quote",
+        "build", "project", "concept", "design", "learn", "trick", "hack", "recommend", "worth", "must-see", "must try",
+    ]
+    private nonisolated static let gameWords = ["level", "score", "victory", "defeat", "achievement", "unlocked", "high score", "xp", "rank", "quest"]
+    /// Screen furniture that says nothing about why the screenshot was taken.
+    private nonisolated static let chrome: Set<String> = [
+        "search", "cancel", "done", "back", "share", "edit", "reply", "send", "more", "follow", "following", "like",
+        "comment", "comments", "home", "settings", "menu", "close", "next", "ok", "lte", "5g", "4g", "wi-fi", "messages",
+    ]
+
+    private nonisolated static func isChrome(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count < 3 || chrome.contains(trimmed.lowercased()) { return true }
+        return trimmed.unicodeScalars.allSatisfy { !CharacterSet.letters.contains($0) } // clock, battery, counters
+    }
+
+    private nonisolated static func hasDate(_ text: String) -> Bool {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue) else { return false }
+        return detector.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    // shortcut: keyword rules tuned by eye; Claude does this properly when a key is added.
+    nonisolated static func classify(_ lines: [String]) -> (kind: NoteKind, title: String, points: [String])? {
+        let useful = lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !isChrome($0) }
+        let wordCount = useful.reduce(0) { $0 + $1.split(separator: " ").count }
+        guard wordCount >= 4 else { return nil }
+        let lower = useful.joined(separator: "\n").lowercased()
+        let hits = { (words: [String]) in words.filter(lower.contains).count }
+        let taskHits = hits(taskWords) + (hasDate(lower) ? 1 : 0)
+        let kind: NoteKind
+        if hits(gameWords) >= 2 { kind = .game }
+        else if wordCount < 8 { return nil }
+        else if hits(eventWords) >= 1 && hasDate(lower) { kind = .event }
+        else if taskHits >= 2 || (taskHits == 1 && taskHits >= hits(ideaWords)) { kind = .task }
+        else if hits(ideaWords) >= 1 { kind = .idea }
+        else if wordCount >= 25 { kind = .info }
+        else { return nil }
+        let title = useful.first { $0.split(separator: " ").count >= 3 } ?? useful[0]
+        let cues = kind == .task ? taskWords : kind == .idea ? ideaWords : []
+        var points = useful.filter { line in
+            line != title && line.split(separator: " ").count >= 4 && (cues.isEmpty || cues.contains { line.lowercased().contains($0) } || hasDate(line))
+        }
+        if points.isEmpty { points = useful.filter { $0 != title && $0.split(separator: " ").count >= 4 } }
+        return (kind, String(title.prefix(90)), Array(points.prefix(6)).map { String($0.prefix(200)) })
+    }
+
+    // MARK: Merging
+
+    private nonisolated static let stopWords: Set<String> = [
+        "this", "that", "with", "from", "have", "your", "will", "they", "their", "there", "what", "when", "where", "which",
+        "about", "would", "could", "should", "been", "were", "more", "just", "like", "into", "than", "then", "them", "also",
+        "only", "some", "very", "here", "over", "after", "before", "because", "these", "those", "make", "made", "today",
+    ]
+
+    nonisolated static func keywords(_ text: String) -> Set<String> {
+        Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count >= 4 && !stopWords.contains($0) })
+    }
+
+    nonisolated static func similarity(_ a: Set<String>, _ b: Set<String>) -> Double {
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        return Double(a.intersection(b).count) / Double(a.union(b).count)
+    }
+
+    private func words(_ note: Note) -> Set<String> {
+        Self.keywords(([note.title, note.summary ?? ""] + note.points).joined(separator: " "))
+    }
+
+    private func absorb(_ findings: [Finding], from batch: [Shot], by reader: Reader) {
+        var used = Set<Int>()
+        for finding in findings {
+            let shots = finding.shots.filter(batch.indices.contains)
+            guard !shots.isEmpty else { continue }
+            used.formUnion(shots)
+            let sources = shots.map { index -> NoteSource in
+                let shot = batch[index]
+                var thumb: String?
+                if let jpeg = shot.jpeg {
+                    let name = UUID().uuidString + ".jpg"
+                    if (try? jpeg.write(to: Self.fileURL(name), options: .atomic)) != nil { thumb = name }
+                }
+                return NoteSource(assetId: shot.assetId, taken: shot.taken, text: String(shot.text.prefix(4000)), thumb: thumb)
+            }
+            let incoming = Self.keywords(([finding.title, finding.summary ?? ""] + finding.points).joined(separator: " "))
+            // A model names the note to merge into; the rules pick the closest note by shared words.
+            // shortcut: one fixed overlap threshold, tuned by eye.
+            let index = finding.mergeInto.flatMap { id in notes.firstIndex { $0.id == id } }
+                ?? (reader != .rules ? nil : notes.indices
+                    .filter { notes[$0].kind == finding.kind && !notes[$0].done }
+                    .map { ($0, Self.similarity(incoming, words(notes[$0]))) }
+                    .filter { $0.1 >= 0.3 }
+                    .max { $0.1 < $1.1 }?.0)
+            let noteId: UUID
+            if let index {
+                var note = notes[index]
+                for point in finding.points where !note.points.contains(where: { Self.similarity(Self.keywords($0), Self.keywords(point)) >= 0.7 }) {
+                    note.points.append(point)
+                }
+                var facts = note.facts ?? []
+                for fact in finding.facts where !facts.contains(fact) { facts.append(fact) }
+                note.facts = facts
+                if let summary = finding.summary, !summary.isEmpty { note.summary = summary } // Claude's summary covers the merged note
+                if let due = finding.due, !due.isEmpty { note.due = due }
+                note.sources += sources
+                note.updated = Date()
+                note.done = false
+                notes[index] = note
+                noteId = note.id
+            } else {
+                let note = Note(id: UUID(), kind: finding.kind, title: finding.title, summary: finding.summary, points: finding.points,
+                                facts: finding.facts, due: finding.due, sources: sources, updated: Date())
+                notes.insert(note, at: 0)
+                noteId = note.id
+            }
+            refreshMontage(noteId)
+            for index in shots { read[batch[index].assetId] = ReadMark(note: noteId, by: reader) }
+        }
+        for index in batch.indices where !used.contains(index) {
+            read[batch[index].assetId] = ReadMark(note: nil, by: reader)
+        }
+    }
+
+    // MARK: Montages
+
+    /// Games with two or more screenshots get a montage, rebuilt as screenshots are added.
+    private func refreshMontage(_ id: UUID) {
+        guard let index = notes.firstIndex(where: { $0.id == id }), notes[index].kind == .game else { return }
+        let thumbs = notes[index].sources.compactMap(\.thumb)
+        guard thumbs.count >= 2, let data = Self.montage(thumbs) else { return }
+        let name = "montage-\(id.uuidString).jpg"
+        if (try? data.write(to: Self.fileURL(name), options: .atomic)) != nil { notes[index].montage = name }
+    }
+
+    /// Up to 12 screenshots in a grid, each cropped to fill its tile.
+    private nonisolated static func montage(_ thumbs: [String]) -> Data? {
+        let images = thumbs.suffix(12).compactMap { UIImage(contentsOfFile: fileURL($0).path) }
+        guard images.count >= 2 else { return nil }
+        let columns = images.count <= 4 ? 2 : 3
+        let rows = Int((Double(images.count) / Double(columns)).rounded(.up))
+        let landscape = images.filter { $0.size.width > $0.size.height }.count * 2 > images.count
+        let tile = landscape ? CGSize(width: 640, height: 360) : CGSize(width: 360, height: 780)
+        let gap: CGFloat = 8
+        let size = CGSize(width: CGFloat(columns) * tile.width + CGFloat(columns + 1) * gap,
+                          height: CGFloat(rows) * tile.height + CGFloat(rows + 1) * gap)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let result = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            UIColor.black.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            for (index, image) in images.enumerated() {
+                let origin = CGPoint(x: gap + CGFloat(index % columns) * (tile.width + gap), y: gap + CGFloat(index / columns) * (tile.height + gap))
+                let frame = CGRect(origin: origin, size: tile)
+                let scale = max(tile.width / image.size.width, tile.height / image.size.height)
+                let drawn = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+                context.cgContext.saveGState()
+                UIBezierPath(roundedRect: frame, cornerRadius: 12).addClip()
+                image.draw(in: CGRect(x: frame.midX - drawn.width / 2, y: frame.midY - drawn.height / 2, width: drawn.width, height: drawn.height))
+                context.cgContext.restoreGState()
+            }
+        }
+        return result.jpegData(compressionQuality: 0.85)
+    }
+
+    func saveMontageToPhotos(_ id: UUID) async -> Bool {
+        guard let name = notes.first(where: { $0.id == id })?.montage, let image = UIImage(contentsOfFile: Self.fileURL(name).path) else { return false }
+        do {
+            try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.creationRequestForAsset(from: image) }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: Editing
+
+    func update(_ note: Note) {
+        guard let index = notes.firstIndex(where: { $0.id == note.id }) else { return }
+        notes[index] = note
+        notes[index].updated = Date()
+        save()
+    }
+
+    func toggleDone(_ id: UUID) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        notes[index].done.toggle()
+        save()
+    }
+
+    /// The screenshots stay marked as read, so the note doesn't come back.
+    func delete(_ id: UUID) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        let note = notes[index]
+        for name in note.sources.compactMap(\.thumb) + [note.montage].compactMap({ $0 }) {
+            try? FileManager.default.removeItem(at: Self.fileURL(name))
+        }
+        notes.remove(at: index)
+        save()
+    }
+}
+
+// MARK: Claude
+
+/// Sends a batch of screenshots to the Claude API and gets back structured notes.
+private enum ClaudeReader {
+    struct Failure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    static let model = "claude-opus-5-5"
+
+    static let system = """
+    You help someone clear out the screenshots on their phone. They took each screenshot to come back to something later. \
+    You get a batch of screenshots taken around the same time, numbered from 0, with the text the phone read from each. \
+    Work out why each one was kept and save what matters, so the screenshot itself can be deleted.
+
+    Kinds:
+    - task: something they need to do (pay, book, reply, buy, renew), with any deadline.
+    - event: something happening at a time and place (flight, booking, concert, appointment).
+    - idea: something to try, make, cook, learn, buy or visit someday.
+    - info: information worth keeping (an article, instructions, a price comparison, an address, a code, a receipt).
+    - game: moments from a game (scores, wins, characters, achievements). Group a game's screenshots into one item.
+
+    For each item:
+    - title: short and specific, like a note title (e.g. "Renew passport", "Sourdough recipe", "Tokyo hotel booking").
+    - summary: one or two sentences on what this is and why it matters.
+    - points: the key points, rewritten to stand alone, not copied screen text. Leave out ads, menus and UI.
+    - facts: exact details someone would otherwise need the screenshot for: dates, times, prices, amounts, addresses, \
+    booking or order numbers, phone numbers, links, names. Copy these values exactly.
+    - due: the deadline or event date as written, or "" if none.
+    - screenshots: the numbers of the screenshots it came from. Screenshots of the same thing go in one item.
+    - merge_into: if it continues one of the existing notes listed, that note's id; otherwise "".
+
+    Put screenshots with nothing worth keeping (a home screen, a meme with no lasting use, an accidental capture) in skip. \
+    Every screenshot number goes in exactly one item or in skip.
+    """
+
+    static let schema: [String: Any] = [
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "skip"],
+        "properties": [
+            "items": [
+                "type": "array",
+                "items": [
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "title", "summary", "points", "facts", "due", "screenshots", "merge_into"],
+                    "properties": [
+                        "kind": ["type": "string", "enum": NoteKind.allCases.map(\.rawValue)],
+                        "title": ["type": "string"],
+                        "summary": ["type": "string"],
+                        "points": ["type": "array", "items": ["type": "string"]],
+                        "facts": [
+                            "type": "array",
+                            "items": [
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["label", "value"],
+                                "properties": ["label": ["type": "string"], "value": ["type": "string"]],
+                            ],
+                        ],
+                        "due": ["type": "string"],
+                        "screenshots": ["type": "array", "items": ["type": "integer"]],
+                        "merge_into": ["type": "string"],
+                    ],
+                ],
+            ],
+            "skip": ["type": "array", "items": ["type": "integer"]],
+        ],
+    ]
+
+    private struct Reply: Decodable {
+        struct Block: Decodable {
+            let type: String
+            let text: String?
+        }
+        let content: [Block]
+        let stop_reason: String?
+    }
+
+    private struct Result: Decodable {
+        struct Item: Decodable {
+            let kind: String
+            let title: String
+            let summary: String
+            let points: [String]
+            let facts: [NoteFact]
+            let due: String
+            let screenshots: [Int]
+            let merge_into: String
+        }
+        let items: [Item]
+        let skip: [Int]
+    }
+
+    static func read(_ batch: [Shot], existing: [(UUID, NoteKind, String)], key: String) async throws -> [Finding] {
+        var content: [[String: Any]] = []
+        let formatter = DateFormatter()
+        formatter.dateFormat = "d MMM yyyy, HH:mm"
+        for (index, shot) in batch.enumerated() {
+            let taken = shot.taken.map(formatter.string(from:)) ?? "unknown time"
+            content.append(["type": "text", "text": "Screenshot \(index), taken \(taken). Text read from it:\n\(shot.text.isEmpty ? "(none)" : String(shot.text.prefix(3000)))"])
+            if let jpeg = shot.jpeg {
+                content.append(["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": jpeg.base64EncodedString()]])
+            }
+        }
+        let list = existing.map { "\($0.0.uuidString) | \($0.1.rawValue) | \($0.2)" }.joined(separator: "\n")
+        content.append(["type": "text", "text": "Existing notes (id | kind | title):\n\(list.isEmpty ? "(none)" : list)"])
+
+        let body: [String: Any] = [
+            "model": model,
+            "max_tokens": 8000,
+            "system": system,
+            "output_config": ["effort": "low", "format": ["type": "json_schema", "schema": schema]],
+            // On a safety decline, the API re-runs the request on a fallback model instead of returning nothing.
+            "fallbacks": "default",
+            "messages": [["role": "user", "content": content]],
+        ]
+        var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 180
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue(key, forHTTPHeaderField: "x-api-key")
+        request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
+        request.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        switch code {
+        case 200: break
+        case 401, 403: throw Failure(message: "Claude didn't accept the API key. Check it in Notes > Claude.")
+        case 429: throw Failure(message: "Claude is rate-limiting this key. Reading carries on next time the app opens.")
+        case 400:
+            let detail = String(data: data, encoding: .utf8).map { String($0.prefix(300)) } ?? ""
+            throw Failure(message: "Claude rejected the request (400). \(detail)")
+        default: throw Failure(message: "Claude couldn't be reached (\(code)). Reading carries on next time.")
+        }
+        let reply = try JSONDecoder().decode(Reply.self, from: data)
+        if reply.stop_reason == "refusal" {
+            // Declined even after the fallback: treat the batch as having nothing to keep.
+            return []
+        }
+        guard let text = reply.content.first(where: { $0.type == "text" })?.text, let json = text.data(using: .utf8) else {
+            throw Failure(message: "Claude's reply had no notes in it.")
+        }
+        let result = try JSONDecoder().decode(Result.self, from: json)
+        return result.items.map { item in
+            Finding(
+                kind: NoteKind(rawValue: item.kind) ?? .info,
+                title: String(item.title.prefix(120)),
+                summary: item.summary.isEmpty ? nil : item.summary,
+                points: item.points,
+                facts: item.facts.filter { !$0.value.isEmpty },
+                due: item.due.isEmpty ? nil : item.due,
+                shots: item.screenshots,
+                mergeInto: UUID(uuidString: item.merge_into)
+            )
+        }
+    }
+}
+
+// MARK: Apple Intelligence
+
+/// Apple's on-device model (iOS 26, Apple Intelligence iPhones): free, offline, private. It reads the text the phone
+/// recognised, not the images, and has a small context, so the batch is trimmed to fit.
+private enum AppleReader {
+    static var available: Bool {
+        #if canImport(FoundationModels)
+        if #available(iOS 26, *) {
+            if case .available = SystemLanguageModel.default.availability { return true }
+        }
+        #endif
+        return false
+    }
+
+    static var unavailableReason: String {
+        #if canImport(FoundationModels)
+        if #available(iOS 26, *) {
+            switch SystemLanguageModel.default.availability {
+            case .available: return ""
+            case .unavailable(.deviceNotEligible): return "This iPhone can't run Apple Intelligence (it needs an iPhone 15 Pro or newer)."
+            case .unavailable(.appleIntelligenceNotEnabled): return "Turn on Apple Intelligence in Settings > Apple Intelligence & Siri."
+            case .unavailable(.modelNotReady): return "Apple Intelligence is still downloading its model; it'll be used once ready."
+            case .unavailable: return "Apple Intelligence isn't available right now."
+            }
+        }
+        #endif
+        return "Apple Intelligence needs iOS 26."
+    }
+
+    /// Nil when the model can't help with this batch (declined, out of room, or unavailable).
+    static func read(_ batch: [Shot], existing: [(UUID, NoteKind, String)]) async -> [Finding]? {
+        #if canImport(FoundationModels)
+        if #available(iOS 26, *), available {
+            return await AppleModel.read(batch, existing: existing)
+        }
+        #endif
+        return nil
+    }
+}
+
+#if canImport(FoundationModels)
+@available(iOS 26, *)
+private enum AppleModel {
+    @Generable
+    struct Fact {
+        @Guide(description: "What the value is, e.g. Price, Address, Booking number, Date")
+        var label: String
+        @Guide(description: "The exact value copied from the screenshot")
+        var value: String
+    }
+
+    @Generable
+    struct Item {
+        @Guide(description: "One of: task, event, idea, info, game")
+        var kind: String
+        @Guide(description: "A short, specific note title")
+        var title: String
+        @Guide(description: "One sentence on what this is and why it matters")
+        var summary: String
+        @Guide(description: "Key points rewritten to stand alone; no ads, menus or screen furniture", .maximumCount(6))
+        var points: [String]
+        @Guide(description: "Exact details: dates, times, prices, addresses, codes, phone numbers, links, names", .maximumCount(8))
+        var facts: [Fact]
+        @Guide(description: "Deadline or event date as written, or empty")
+        var due: String
+        @Guide(description: "Numbers of the screenshots this came from")
+        var screenshots: [Int]
+        @Guide(description: "Number of the existing note this continues, or -1")
+        var mergeInto: Int
+    }
+
+    @Generable
+    struct Result {
+        var items: [Item]
+        @Guide(description: "Numbers of screenshots with nothing worth keeping")
+        var skip: [Int]
+    }
+
+    static let instructions = """
+    You turn phone screenshots into notes so the screenshots can be deleted. Each screenshot was taken to come back to later. \
+    Kinds: task (something to do, with any deadline), event (something at a time and place), idea (something to try, make, \
+    learn, buy or visit), info (information worth keeping), game (moments from a game; one item per game). \
+    Screenshots about the same thing go in one item. Copy exact details into facts. \
+    If an item continues an existing note, give that note's number in mergeInto. \
+    Put screenshots with nothing worth keeping in skip. Every screenshot number goes in one item or in skip.
+    """
+
+    static func read(_ batch: [Shot], existing: [(UUID, NoteKind, String)]) async -> [Finding]? {
+        // The on-device model has a small context: keep each screenshot's text short.
+        let perShot = max(300, 2400 / max(batch.count, 1))
+        var prompt = batch.enumerated().map { index, shot in
+            "Screenshot \(index):\n\(shot.text.isEmpty ? "(no text)" : String(shot.text.prefix(perShot)))"
+        }.joined(separator: "\n\n")
+        if !existing.isEmpty {
+            prompt += "\n\nExisting notes:\n" + existing.enumerated().map { "\($0.offset): [\($0.element.1.rawValue)] \($0.element.2)" }.joined(separator: "\n")
+        }
+        do {
+            let session = LanguageModelSession(instructions: instructions)
+            let result = try await session.respond(to: prompt, generating: Result.self).content
+            return result.items.map { item in
+                Finding(
+                    kind: NoteKind(rawValue: item.kind.lowercased()) ?? .info,
+                    title: String(item.title.prefix(120)),
+                    summary: item.summary.isEmpty ? nil : item.summary,
+                    points: item.points,
+                    facts: item.facts.filter { !$0.value.isEmpty }.map { NoteFact(label: $0.label, value: $0.value) },
+                    due: item.due.isEmpty ? nil : item.due,
+                    shots: item.screenshots,
+                    mergeInto: existing.indices.contains(item.mergeInto) ? existing[item.mergeInto].0 : nil
+                )
+            }
+        } catch {
+            Diag.note("notes: apple model failed: \(error)")
+            return nil
+        }
+    }
+}
+#endif
+
+// MARK: Keychain
+
+/// The API key stays in the iPhone's Keychain, never in the app's files or settings.
+enum Keychain {
+    static let claudeKey = "claude-api-key"
+
+    static func read(_ account: String) -> String? {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account,
+                                    kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func write(_ account: String, _ value: String) {
+        delete(account)
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account,
+                                    kSecValueData as String: Data(value.utf8),
+                                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    static func delete(_ account: String) {
+        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account] as CFDictionary)
+    }
+}
+
+// MARK: Screens
+
+struct NotesView: View {
+    @ObservedObject private var store = NotesStore.shared
+    @State private var kind: NoteKind?
+    @State private var showDone = false
+
+    var body: some View {
+        let shown = store.notes
+            .filter { kind == nil || $0.kind == kind }
+            .filter { showDone || !$0.done }
+            .sorted { $0.updated > $1.updated }
+        List {
+            Section {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        chip("All", selected: kind == nil) { kind = nil }
+                        ForEach(NoteKind.allCases, id: \.self) { item in
+                            chip(item.title, selected: kind == item) { kind = item }
+                        }
+                    }
+                }
+                Toggle("Show finished", isOn: $showDone)
+                if let status = store.status { Text(status).font(.caption).foregroundStyle(.secondary) }
+                if let error = store.lastError { Text(error).font(.caption).foregroundStyle(.red) }
+            }
+            if shown.isEmpty {
+                Text(store.running ? "Reading screenshots…" : "Nothing here yet.").foregroundStyle(.secondary)
+            }
+            ForEach(shown) { note in
+                NavigationLink { NoteDetail(id: note.id) } label: { NoteRow(note: note) }
+                    .swipeActions {
+                        Button(note.done ? "Not done" : "Done") { store.toggleDone(note.id) }.tint(.green)
+                        Button("Delete", role: .destructive) { store.delete(note.id) }
+                    }
+            }
+        }
+        .navigationTitle("Notes")
+        .toolbar {
+            NavigationLink { ReadingSettings() } label: { Label("How notes are made", systemImage: "sparkles") }
+        }
+    }
+
+    private func chip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.bordered)
+            .tint(selected ? .accentColor : .secondary)
+            .font(.subheadline)
+    }
+}
+
+private struct ReadingSettings: View {
+    @ObservedObject private var store = NotesStore.shared
+    @State private var key = ""
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Apple Intelligence", value: AppleReader.available ? "Ready" : "Not available")
+            } header: {
+                Text("On this phone, free")
+            } footer: {
+                Text(AppleReader.available
+                     ? "Notes are made by Apple's on-device model: free, works offline, and nothing leaves the phone."
+                     : "\(AppleReader.unavailableReason) Until then, simpler built-in rules make the notes.")
+            }
+            Section {
+                SecureField(store.hasKey ? "Key saved. Paste a new one to replace it" : "Claude API key (sk-ant-…)", text: $key)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Save key") { store.setKey(key); key = "" }.disabled(key.isEmpty)
+                if store.hasKey { Button("Remove key", role: .destructive) { store.setKey("") } }
+                Toggle("Read screenshots with Claude", isOn: $store.useClaude).disabled(!store.hasKey)
+            } header: {
+                Text("Claude (optional, paid)")
+            } footer: {
+                Text("Better at picking out what matters, and reads the images, not just the text. Get a key at platform.claude.com. With this on, screenshots and their text are sent to Anthropic's API to be read; nothing else from your library is. A batch of up to six screenshots costs roughly 2 to 5 US cents, billed to the key's account. The key stays in this phone's Keychain.")
+            }
+            if store.rereadableCount > 0 {
+                Section {
+                    Button("Re-read \(store.rereadableCount) screenshots with \(store.bestReader == .claude ? "Claude" : "Apple Intelligence")") { store.reread() }
+                        .disabled(store.running)
+                } footer: {
+                    Text("These were read by something simpler before this was set up. Existing notes are kept and may be added to.")
+                }
+            }
+        }
+        .navigationTitle("How notes are made")
+    }
+}
+
+private struct NoteRow: View {
+    let note: Note
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: note.done ? "checkmark.circle.fill" : note.kind.symbol)
+                .foregroundStyle(note.done ? Color.green : Color.accentColor)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(note.title).font(.body.weight(.medium)).lineLimit(2).strikethrough(note.done)
+                if let summary = note.summary {
+                    Text(summary).font(.caption).lineLimit(2)
+                } else {
+                    ForEach(note.points.prefix(2), id: \.self) { Text("• " + $0).font(.caption).lineLimit(1) }
+                }
+                Text(detail).font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var detail: String {
+        var parts: [String] = []
+        if let due = note.due { parts.append("Due " + due) }
+        parts.append(note.sources.count == 1 ? "1 screenshot" : "\(note.sources.count) screenshots")
+        if let first = note.sources.compactMap(\.taken).min() { parts.append(first.formatted(date: .abbreviated, time: .omitted)) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct NoteDetail: View {
+    let id: UUID
+    @ObservedObject private var store = NotesStore.shared
+    @State private var newPoint = ""
+    @State private var montageSaved: Bool?
+
+    var body: some View {
+        if let note = store.notes.first(where: { $0.id == id }) {
+            List {
+                if let montage = note.montage, let image = UIImage(contentsOfFile: NotesStore.fileURL(montage).path) {
+                    Section {
+                        Image(uiImage: image).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 8))
+                        Button(montageSaved == true ? "Saved to Photos" : montageSaved == false ? "Couldn't save. Try again" : "Save montage to Photos") {
+                            Task { montageSaved = await store.saveMontageToPhotos(id) }
+                        }
+                        .disabled(montageSaved == true)
+                    }
+                }
+                Section {
+                    TextField("Title", text: binding(note, \.title), axis: .vertical).font(.headline)
+                    if note.summary != nil {
+                        TextField("Summary", text: Binding(get: { note.summary ?? "" }, set: { var copy = note; copy.summary = $0; store.update(copy) }), axis: .vertical)
+                    }
+                    Picker("Kind", selection: binding(note, \.kind)) {
+                        ForEach(NoteKind.allCases, id: \.self) { Label($0.title, systemImage: $0.symbol).tag($0) }
+                    }
+                    if let due = note.due { LabeledContent("Due", value: due) }
+                    Toggle("Finished", isOn: binding(note, \.done))
+                }
+                if let facts = note.facts, !facts.isEmpty {
+                    Section("Details") {
+                        ForEach(facts, id: \.self) { fact in
+                            LabeledContent(fact.label) { Text(fact.value).textSelection(.enabled).multilineTextAlignment(.trailing) }
+                        }
+                    }
+                }
+                Section("Points") {
+                    ForEach(note.points.indices, id: \.self) { index in
+                        TextField("Point", text: Binding(
+                            get: { note.points.indices.contains(index) ? note.points[index] : "" },
+                            set: { var copy = note; copy.points[index] = $0; store.update(copy) }
+                        ), axis: .vertical)
+                    }
+                    .onDelete { offsets in var copy = note; copy.points.remove(atOffsets: offsets); store.update(copy) }
+                    TextField("Add a point", text: $newPoint)
+                        .onSubmit {
+                            guard !newPoint.isEmpty else { return }
+                            var copy = note; copy.points.append(newPoint); store.update(copy); newPoint = ""
+                        }
+                }
+                Section("From \(note.sources.count == 1 ? "this screenshot" : "these \(note.sources.count) screenshots")") {
+                    ForEach(note.sources) { SourceRow(source: $0) }
+                }
+            }
+            .navigationTitle(note.kind.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ShareLink(item: shareText(note)) }
+        } else {
+            Text("This note was deleted.").foregroundStyle(.secondary)
+        }
+    }
+
+    private func shareText(_ note: Note) -> String {
+        var lines = [note.title]
+        if let summary = note.summary { lines.append(summary) }
+        if let due = note.due { lines.append("Due: " + due) }
+        lines += (note.facts ?? []).map { "\($0.label): \($0.value)" }
+        lines += note.points.map { "• " + $0 }
+        return lines.joined(separator: "\n")
+    }
+
+    private func binding<Value>(_ note: Note, _ path: WritableKeyPath<Note, Value>) -> Binding<Value> {
+        Binding(get: { note[keyPath: path] }, set: { var copy = note; copy[keyPath: path] = $0; store.update(copy) })
+    }
+}
+
+private struct SourceRow: View {
+    let source: NoteSource
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let thumb = source.thumb, let image = UIImage(contentsOfFile: NotesStore.fileURL(thumb).path) {
+                Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: expanded ? 600 : 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            if let taken = source.taken {
+                Text(taken.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
+            }
+            Text(source.text).font(.caption).lineLimit(expanded ? nil : 4).textSelection(.enabled)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { expanded.toggle() }
+    }
+}

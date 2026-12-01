@@ -150,12 +150,29 @@ final class Uploader: ObservableObject {
         .photo, .alternatePhoto, .fullSizePhoto, .video, .fullSizeVideo, .pairedVideo, .fullSizePairedVideo, .audio,
     ]
 
+    /// In Application Support, not Caches: iOS empties Caches when the phone runs low on space,
+    /// which forced a full re-read of the library on the next open.
     private nonisolated static var cacheURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("library.json")
+    }
+    private nonisolated static var oldCacheURL: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("library.json")
     }
+    /// Items with nothing to send (no photo or video resource), so they aren't re-read on every open.
+    private nonisolated static var skippedURL: URL { cacheURL.deletingLastPathComponent().appendingPathComponent("library-skipped.json") }
 
     private nonisolated static func saveCache(_ media: [Media]) {
         if let data = try? JSONEncoder().encode(media) { try? data.write(to: cacheURL, options: .atomic) }
+    }
+
+    private nonisolated static func loadCache() -> [Media] {
+        if !FileManager.default.fileExists(atPath: cacheURL.path), FileManager.default.fileExists(atPath: oldCacheURL.path) {
+            try? FileManager.default.moveItem(at: oldCacheURL, to: cacheURL)
+        }
+        guard let data = try? Data(contentsOf: cacheURL) else { return [] }
+        return (try? JSONDecoder().decode([Media].self, from: data)) ?? []
     }
 
     /// Shows the saved list straight away, then catches up with whatever changed since.
@@ -164,10 +181,7 @@ final class Uploader: ObservableObject {
         scanning = true
         defer { scanning = false }
         if media.isEmpty {
-            let cached = await Task.detached(priority: .userInitiated) { () -> [Media] in
-                guard let data = try? Data(contentsOf: Self.cacheURL) else { return [] }
-                return (try? JSONDecoder().decode([Media].self, from: data)) ?? []
-            }.value
+            let cached = await Task.detached(priority: .userInitiated) { Self.loadCache() }.value
             if !cached.isEmpty {
                 media = cached
                 updateCounts()
@@ -206,22 +220,37 @@ final class Uploader: ObservableObject {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMM"
-        let newCount = max(assets.count - known.count, 1)
-        var read = 0
+        let oldSkipped = (try? JSONDecoder().decode([String: Date?].self, from: Data(contentsOf: skippedURL))) ?? [:]
+        var skipped: [String: Date?] = [:]
+        let newCount = max(assets.count - known.count - oldSkipped.count, 1)
+        var read = 0, changed = 0
+        var seen = Set<String>()
         var result: [Media] = []
         result.reserveCapacity(assets.count)
+        let started = Date()
         assets.enumerateObjects { asset, _, _ in
-            if let saved = known[asset.localIdentifier], saved.modified == asset.modificationDate {
+            let id = asset.localIdentifier
+            seen.insert(id)
+            if let saved = known[id], saved.modified == asset.modificationDate {
                 result.append(saved)
                 return
             }
+            if let date = oldSkipped[id], date == asset.modificationDate {
+                skipped[id] = date
+                return
+            }
             read += 1
+            if known[id] != nil { changed += 1 }
             if read % 200 == 0 { progress(read, max(newCount, read)) }
             if known.isEmpty, read == 200 || read % 2000 == 0 { partial(result) }
-            // A long first read survives being closed partway.
-            if read % 5000 == 0 { saveCache(result) }
+            // A long read survives being closed partway. Items not reached yet keep their saved
+            // entries; saving only `result` used to drop them, so the next open re-read them all.
+            if read % 5000 == 0 { saveCache(result + known.values.filter { !seen.contains($0.id) }) }
             let resources = PHAssetResource.assetResources(for: asset).filter { wanted.contains($0.type) }
-            guard !resources.isEmpty else { return }
+            guard !resources.isEmpty else {
+                skipped[id] = asset.modificationDate
+                return
+            }
             let date = asset.creationDate ?? asset.modificationDate ?? Date()
             let sizes = resources.map(size(of:))
             let keys = zip(resources, sizes).map { resource, size in key(remoteName(resource, in: resources), size) }
@@ -233,6 +262,8 @@ final class Uploader: ObservableObject {
                 keys: keys, sizes: sizes))
         }
         saveCache(result)
+        if let data = try? JSONEncoder().encode(skipped) { try? data.write(to: skippedURL, options: .atomic) }
+        Diag.note("library: \(assets.count) items, \(known.count) saved, read \(read) (\(changed) changed) in \(Int(Date().timeIntervalSince(started)))s")
         return result
     }
 

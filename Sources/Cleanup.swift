@@ -3,7 +3,8 @@ import Photos
 import SwiftUI
 import Vision
 
-/// Suggests clutter to delete: similar shots, old screenshots, very short videos and unpicked burst frames.
+/// Suggests clutter to delete: similar shots, screenshots already read into Notes, blurry photos,
+/// very short videos and unpicked burst frames.
 /// Everything runs on the phone, and only items already checksum-confirmed on the desktop are ever suggested.
 @MainActor
 final class Cleanup: ObservableObject {
@@ -14,6 +15,16 @@ final class Cleanup: ObservableObject {
     @Published private(set) var screenshots: [String] = []
     @Published private(set) var shortVideos: [String] = []
     @Published private(set) var burstExtras: [String] = []
+    /// Blurry photos with no sharper Live Photo frame to fall back on.
+    @Published private(set) var blurry: [String] = []
+    /// Blurry Live Photos → the time (seconds) of their sharpest frame.
+    @Published private(set) var sharperFrames: [String: Double] = [:]
+    @Published private(set) var savingFrames = false
+    /// Sharpness already measured, so "Look again" doesn't redo the whole library. Photo id → score.
+    private var sharpness: [String: Double] = (try? JSONDecoder().decode([String: Double].self, from: Data(contentsOf: Cleanup.sharpnessURL))) ?? [:]
+    private nonisolated static var sharpnessURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("sharpness.json")
+    }
     @Published private(set) var status: String?
     @Published private(set) var running = false
     @Published private(set) var scanned = false
@@ -25,10 +36,12 @@ final class Cleanup: ObservableObject {
         let backedUp = uploader.backedUp
         sizes = Dictionary(uploader.media.map { ($0.id, $0.size) }, uniquingKeysWith: { first, _ in first })
         let sizeSnapshot = sizes
+        let readScreenshots = NotesStore.shared.readScreenshots
         Task {
             status = "Sorting \(backedUp.count) backed-up items…"
-            let found = await Task.detached(priority: .utility) { Self.categorise(backedUp) }.value
+            let found = await Task.detached(priority: .utility) { Self.categorise(backedUp, readScreenshots: readScreenshots) }.value
             (screenshots, shortVideos, burstExtras, similar) = (found.screenshots, found.shortVideos, found.bursts, [])
+            blurry = found.photos.filter { (sharpness[$0] ?? .infinity) < Self.blurLimit && sharperFrames[$0] == nil }
             scanned = true
             // Comparing pictures is the slow part, so it only runs on photos taken within a minute of each other, and only while charging.
             for (index, run) in found.runs.enumerated() {
@@ -42,6 +55,7 @@ final class Cleanup: ObservableObject {
                 let groups = await Task.detached(priority: .utility) { Self.group(run, sizes: sizeSnapshot) }.value
                 similar += groups
             }
+            await findBlurry(found.photos)
             status = nil
             running = false
         }
@@ -53,21 +67,177 @@ final class Cleanup: ObservableObject {
         screenshots = screenshots.filter(onPhone.contains)
         shortVideos = shortVideos.filter(onPhone.contains)
         burstExtras = burstExtras.filter(onPhone.contains)
+        blurry = blurry.filter(onPhone.contains)
+        sharperFrames = sharperFrames.filter { onPhone.contains($0.key) }
+    }
+
+    // MARK: Blurry photos
+
+    // shortcut: fixed limits tuned by eye on a few photos; make them settings if they flag too much or too little.
+    private nonisolated static let blurLimit = 45.0
+    /// A Live Photo frame must be this much sharper than the photo to be worth saving instead.
+    private nonisolated static let frameGain = 1.4
+
+    /// Measures every photo not measured before; blurry Live Photos get their frames checked for a sharper one.
+    private func findBlurry(_ photos: [String]) async {
+        let todo = photos.filter { sharpness[$0] == nil }
+        for (index, id) in todo.enumerated() {
+            let battery = UIDevice.current.batteryState
+            guard battery == .charging || battery == .full else {
+                status = "Paused checking for blur after \(index) of \(todo.count) photos. Plug in the phone and tap Look again."
+                break
+            }
+            if index % 50 == 0 { status = "Checking for blur: \(index) of \(todo.count)" }
+            guard let score = await Task.detached(priority: .utility, operation: { Self.photoSharpness(id) }).value else { continue }
+            sharpness[id] = score
+            if index % 200 == 199 { saveSharpness() }
+        }
+        saveSharpness()
+        var blurry: [String] = []
+        for id in photos {
+            guard let score = sharpness[id], score < Self.blurLimit else { continue }
+            if sharperFrames[id] == nil, let frame = await Self.bestLiveFrame(id), frame.score >= max(Self.blurLimit, score * Self.frameGain) {
+                sharperFrames[id] = frame.time
+            } else if sharperFrames[id] == nil {
+                blurry.append(id)
+            }
+        }
+        self.blurry = blurry
+    }
+
+    private func saveSharpness() {
+        let snapshot = sharpness
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: Self.sharpnessURL, options: .atomic) }
+        }
+    }
+
+    /// Saves each sharper frame as a new photo (same date and place), then offers the blurry originals for deletion.
+    func saveSharperFrames() {
+        guard !savingFrames else { return }
+        savingFrames = true
+        let frames = sharperFrames
+        Task {
+            var saved = 0
+            for (id, time) in frames {
+                status = "Saving sharper frames: \(saved) of \(frames.count)"
+                if await Self.saveFrame(id, at: time) {
+                    saved += 1
+                    sharperFrames[id] = nil
+                    blurry.append(id)
+                }
+            }
+            status = saved == frames.count ? nil : "Saved \(saved) of \(frames.count) frames. The rest couldn't be read from this phone."
+            savingFrames = false
+        }
+    }
+
+    /// Variance of the Laplacian on a small grey copy: low means few sharp edges.
+    nonisolated static func sharpness(of image: CGImage) -> Double {
+        let width = 384
+        let height = max(64, min(1024, width * image.height / max(image.width, 1)))
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        return pixels.withUnsafeMutableBytes { buffer -> Double in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return .infinity }
+            context.interpolationQuality = .medium
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            let p = buffer.bindMemory(to: UInt8.self)
+            var sum = 0.0, squares = 0.0
+            for y in 1..<(height - 1) {
+                for x in 1..<(width - 1) {
+                    let i = y * width + x
+                    let value = 4 * Double(p[i]) - Double(p[i - 1]) - Double(p[i + 1]) - Double(p[i - width]) - Double(p[i + width])
+                    sum += value
+                    squares += value * value
+                }
+            }
+            let count = Double((width - 2) * (height - 2))
+            return squares / count - (sum / count) * (sum / count)
+        }
+    }
+
+    private nonisolated static func photoSharpness(_ id: String) -> Double? {
+        autoreleasepool {
+            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
+            let options = PHImageRequestOptions()
+            options.isSynchronous = true
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = false // iCloud-only photos are measured once they're on the phone
+            var image: CGImage?
+            PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 1024, height: 1024), contentMode: .aspectFit, options: options) { result, _ in
+                image = result?.cgImage
+            }
+            return image.map(sharpness(of:))
+        }
+    }
+
+    /// Copies a Live Photo's video to tmp; the caller removes it.
+    private nonisolated static func liveVideo(_ asset: PHAsset) async -> URL? {
+        guard asset.mediaSubtypes.contains(.photoLive),
+              let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .pairedVideo }) else { return nil }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = false
+        do { try await PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) } catch { return nil }
+        return url
+    }
+
+    private nonisolated static func bestLiveFrame(_ id: String) async -> (time: Double, score: Double)? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject, let url = await liveVideo(asset) else { return nil }
+        defer { try? FileManager.default.removeItem(at: url) }
+        let video = AVURLAsset(url: url)
+        guard let duration = try? await video.load(.duration), duration.seconds > 0 else { return nil }
+        let generator = AVAssetImageGenerator(asset: video)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        generator.maximumSize = CGSize(width: 1024, height: 1024)
+        var best: (time: Double, score: Double)?
+        for step in 0..<12 {
+            let seconds = duration.seconds * Double(step) / 11
+            guard let frame = try? generator.copyCGImage(at: CMTime(seconds: seconds, preferredTimescale: 600), actualTime: nil) else { continue }
+            let score = sharpness(of: frame)
+            if score > (best?.score ?? -1) { best = (seconds, score) }
+        }
+        return best
+    }
+
+    private nonisolated static func saveFrame(_ id: String, at seconds: Double) async -> Bool {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject, let url = await liveVideo(asset) else { return false }
+        defer { try? FileManager.default.removeItem(at: url) }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        guard let frame = try? generator.copyCGImage(at: CMTime(seconds: seconds, preferredTimescale: 600), actualTime: nil) else { return false }
+        let image = UIImage(cgImage: frame)
+        let (created, location) = (asset.creationDate, asset.location)
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetChangeRequest.creationRequestForAsset(from: image)
+                request.creationDate = created
+                request.location = location
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 
     private struct Found: Sendable {
+        var photos: [String] = []
         var screenshots: [String] = []
         var shortVideos: [String] = []
         var bursts: [String] = []
         var runs: [[String]] = []
     }
 
-    private nonisolated static func categorise(_ backedUp: Set<String>) -> Found {
+    private nonisolated static func categorise(_ backedUp: Set<String>, readScreenshots: Set<String>) -> Found {
         let options = PHFetchOptions()
         options.includeAllBurstAssets = true
         options.includeHiddenAssets = false
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-        let monthAgo = Date().addingTimeInterval(-30 * 86400)
         var found = Found()
         var run: [String] = []
         var lastDate: Date?
@@ -80,13 +250,15 @@ final class Cleanup: ObservableObject {
             }
             guard asset.mediaType == .image else { return }
             if asset.mediaSubtypes.contains(.photoScreenshot) {
-                if (asset.creationDate ?? .distantFuture) < monthAgo { found.screenshots.append(id) }
+                // Only once its text has been read: anything worth keeping is then in Notes.
+                if readScreenshots.contains(id) { found.screenshots.append(id) }
                 return
             }
             if asset.burstIdentifier != nil, asset.burstSelectionTypes.isEmpty {
                 found.bursts.append(id)
                 return
             }
+            found.photos.append(id)
             if let lastDate, let date = asset.creationDate, date.timeIntervalSince(lastDate) <= 60 {
                 run.append(id)
             } else {
@@ -153,10 +325,20 @@ final class Cleanup: ObservableObject {
 struct CleanupTab: View {
     @ObservedObject var uploader: Uploader
     @ObservedObject private var cleanup = Cleanup.shared
+    @ObservedObject private var notes = NotesStore.shared
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    NavigationLink { NotesView() } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Notes from screenshots", systemImage: "note.text")
+                            Text(notes.status ?? "\(notes.notes.filter { !$0.done }.count) open · tasks, ideas and things to read")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Section {
                     Button(cleanup.running ? "Looking…" : cleanup.scanned ? "Look again" : "Look for clutter") { cleanup.scan(uploader) }
                         .disabled(cleanup.running || (uploader.deletablePhotos.isEmpty && uploader.deletableVideos.isEmpty))
@@ -180,7 +362,14 @@ struct CleanupTab: View {
                 if cleanup.scanned {
                     Section("Suggestions") {
                         link("Similar photos", "Best of each set is labelled", groups: cleanup.similar, grouped: true)
-                        link("Screenshots over a month old", nil, groups: [cleanup.screenshots], grouped: false)
+                        link("Screenshots already read", "Anything worth keeping is in Notes", groups: [cleanup.screenshots], grouped: false)
+                        link("Blurry photos", "No sharper Live Photo frame", groups: [cleanup.blurry], grouped: false)
+                        if !cleanup.sharperFrames.isEmpty {
+                            Button(cleanup.savingFrames ? "Saving sharper frames…" : "Save sharper frames for \(cleanup.sharperFrames.count) blurry Live Photos") {
+                                cleanup.saveSharperFrames()
+                            }
+                            .disabled(cleanup.savingFrames)
+                        }
                         link("Videos under 2 seconds", "Usually accidental", groups: [cleanup.shortVideos], grouped: false)
                         link("Unpicked burst photos", "The burst's chosen photo stays", groups: [cleanup.burstExtras], grouped: false)
                     }
