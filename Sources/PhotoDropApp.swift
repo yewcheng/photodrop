@@ -144,7 +144,9 @@ private struct BackupTab: View {
                 if manifest.desktop_online, uploader.moveTotal > 0 {
                     let done = uploader.moveTotal - manifest.holding.count
                     ProgressView(value: Double(done), total: Double(uploader.moveTotal)) {
-                        Text("Copying to desktop: \(done) of \(uploader.moveTotal) files").font(.caption)
+                        // Files, not photos: a Live Photo or an edited photo is more than one file.
+                        let waiting = uploader.counts[.laptop] ?? 0
+                        Text("Copying to desktop: \(done) of \(uploader.moveTotal) files (\(waiting) photo\(waiting == 1 ? "" : "s") and video\(waiting == 1 ? "" : "s") waiting)").font(.caption)
                     }
                 }
             } else if serverURL.isEmpty {
