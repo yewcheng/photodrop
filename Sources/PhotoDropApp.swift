@@ -60,6 +60,7 @@ struct ContentView: View {
         // On the TabView, which never leaves the screen: inside a tab this restarts on every back-navigation.
         .task {
             await uploader.loadLibrary()
+            NotesStore.shared.readNewScreenshots()
             // Keeps "waiting on laptop" moving to "on desktop" while the app is open.
             while !Task.isCancelled {
                 await uploader.refresh()
@@ -82,7 +83,10 @@ struct ContentView: View {
             if phase == .background { Uploader.scheduleBackground() }
             if phase == .active {
                 uploader.resumeIfInterrupted()
-                Task { await uploader.loadLibrary() }
+                Task {
+                    await uploader.loadLibrary()
+                    NotesStore.shared.readNewScreenshots()
+                }
             }
         }
     }
