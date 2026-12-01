@@ -24,7 +24,9 @@ final class Cleanup: ObservableObject {
     @Published private(set) var sharperFrames: [String: Double] = [:]
     @Published private(set) var savingFrames = false
     /// Sharpness already measured, so "Look again" doesn't redo the whole library. Photo id → score.
-    private var sharpness: [String: Double] = (try? JSONDecoder().decode([String: Double].self, from: Data(contentsOf: Cleanup.sharpnessURL))) ?? [:]
+    private var sharpness: [String: Double] = [:]
+    /// Saved results load in the background: they're large, and reading them first made the tab slow to open.
+    private var loading: Task<Void, Never>?
     private nonisolated static var sharpnessURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("sharpness.json")
     }
@@ -38,7 +40,24 @@ final class Cleanup: ObservableObject {
     private var task: Task<Void, Never>?
     private var continued: AnyObject? // BGContinuedProcessingTask, untyped because stored properties can't be availability-gated
     private var grace = UIBackgroundTaskIdentifier.invalid
-    private var steps = (done: Int64(0), total: Int64(1))
+    /// Where the run is: a stage, and how far through it. Turned into one progress figure that only goes up.
+    private var stage = (stage: Stage.notes, done: 0, total: 1, text: "Getting ready…")
+    private var units: Int64 = 0
+    private static let totalUnits: Int64 = 10_000
+
+    private enum Stage {
+        case notes, sort, compare, blur, frames
+        /// Each stage's share of the bar, out of 10,000.
+        var range: (Int64, Int64) {
+            switch self {
+            case .notes: return (0, 3000)
+            case .sort: return (3000, 3500)
+            case .compare: return (3500, 6000)
+            case .blur: return (6000, 9500)
+            case .frames: return (9500, 9990)
+            }
+        }
+    }
     private var lastTitle = Date.distantPast
 
     private struct Saved: Codable {
@@ -56,11 +75,19 @@ final class Cleanup: ObservableObject {
     }
 
     private init() {
-        guard let saved = try? JSONDecoder().decode(Saved.self, from: Data(contentsOf: Self.savedURL)) else { return }
-        (similar, screenshots, shortVideos, burstExtras, blurry, sharperFrames, sizes) =
-            (saved.similar, saved.screenshots, saved.shortVideos, saved.burstExtras, saved.blurry, saved.sharperFrames, saved.sizes)
-        lastRun = saved.date
-        scanned = true
+        loading = Task {
+            let (saved, scores) = await Task.detached(priority: .userInitiated) { () -> (Saved?, [String: Double]) in
+                (try? JSONDecoder().decode(Saved.self, from: Data(contentsOf: Self.savedURL)),
+                 (try? JSONDecoder().decode([String: Double].self, from: Data(contentsOf: Self.sharpnessURL))) ?? [:])
+            }.value
+            sharpness = scores
+            guard let saved else { return }
+            (similar, screenshots, shortVideos, burstExtras, blurry, sharperFrames, sizes) =
+                (saved.similar, saved.screenshots, saved.shortVideos, saved.burstExtras, saved.blurry, saved.sharperFrames, saved.sizes)
+            lastRun = saved.date
+            scanned = true
+            refreshSummary(Uploader.shared)
+        }
     }
 
     private func saveResults() {
@@ -89,6 +116,8 @@ final class Cleanup: ObservableObject {
         /// Clutter still waiting to be sent or checked; it becomes a suggestion once confirmed on the desktop.
         var asideCount = 0
         var unsent: [String] = []
+        /// Bytes each list would free, keyed by list; added up here rather than on every redraw.
+        var bytes: [String: Int64] = [:]
     }
     @Published private(set) var summary = Summary()
     private var summaryGeneration = 0
@@ -97,13 +126,15 @@ final class Cleanup: ObservableObject {
     func refreshSummary(_ uploader: Uploader) {
         summaryGeneration += 1
         let generation = summaryGeneration
-        let backedUp = uploader.backedUp
-        let pending = uploader.pendingIds
-        let (similar, screenshots, blurry, shortVideos, bursts, candidates) = (similar, screenshots, blurry, shortVideos, burstExtras, candidates)
+        // Only copies here (cheap); building sets of ~100,000 ids happens off the main thread.
+        let (photos, videos, pending) = (uploader.deletablePhotos, uploader.deletableVideos, uploader.pendingIds)
+        let (similar, screenshots, blurry, shortVideos, bursts, sizes) = (similar, screenshots, blurry, shortVideos, burstExtras, sizes)
         Task {
             let result = await Task.detached(priority: .userInitiated) { () -> Summary in
+                let backedUp = Set(photos).union(videos)
+                let candidates = Set(similar.flatMap { $0.dropFirst() } + screenshots + shortVideos + bursts + blurry)
                 let aside = candidates.subtracting(backedUp)
-                return Summary(
+                var summary = Summary(
                     similar: similar.compactMap { group in
                         let kept = [group[0]] + group.dropFirst().filter(backedUp.contains)
                         return kept.count > 1 ? kept : nil
@@ -115,6 +146,12 @@ final class Cleanup: ObservableObject {
                     asideCount: aside.count,
                     unsent: aside.filter(pending.contains).sorted()
                 )
+                let total = { (ids: [String]) in ids.compactMap { sizes[$0] }.reduce(0, +) }
+                summary.bytes = [
+                    "similar": total(summary.similar.flatMap { $0.dropFirst() }), "screenshots": total(summary.screenshots),
+                    "blurry": total(summary.blurry), "shortVideos": total(summary.shortVideos), "bursts": total(summary.bursts),
+                ]
+                return summary
             }.value
             if generation == summaryGeneration { summary = result }
         }
@@ -137,27 +174,38 @@ final class Cleanup: ObservableObject {
     func scan(_ uploader: Uploader) {
         guard !running else { return }
         running = true
+        let loaded = loading
         sizes = Dictionary(uploader.media.map { ($0.id, $0.size) }, uniquingKeysWith: { first, _ in first })
         let sizeSnapshot = sizes
         let everything = Set(uploader.media.map(\.id))
-        steps = (0, 1)
+        units = 0
+        stage = (.notes, 0, 1, "Getting ready…")
+        Diag.note("clutter: start, \(everything.count) items")
         beginBackground()
         task = Task {
-            defer { finish() }
-            // Screenshots are read into Notes first, so they can be suggested once their text is safe.
-            status = "Reading screenshots for notes…"
-            let ticker = Task {
+            await loaded?.value // saved blur scores, so finished photos aren't measured again
+            // iOS ends, and marks failed, a background run whose progress stops moving, and some steps
+            // (one screenshot through Apple's model, sorting 100,000 items) take a while. So it moves every few seconds.
+            let heartbeat = Task {
                 while !Task.isCancelled {
-                    let notes = NotesStore.shared
-                    report(done: Int64(notes.readDone), total: Int64(max(notes.readTotal, 1)), "Reading screenshots: \(notes.readDone) of \(notes.readTotal)")
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    if stage.stage == .notes {
+                        let notes = NotesStore.shared
+                        stage.done = notes.readDone
+                        stage.total = max(notes.readTotal, 1)
+                        stage.text = notes.readTotal == 0 ? "Checking for new screenshots…" : "Reading screenshots: \(notes.readDone) of \(notes.readTotal)"
+                    }
+                    report()
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
                 }
             }
+            defer { heartbeat.cancel(); finish() }
+            // Screenshots are read into Notes first, so they can be suggested once their text is safe.
+            status = "Reading screenshots for notes…"
             await NotesStore.shared.readAll()
-            ticker.cancel()
-            if let reason = pauseReason() { status = reason; return }
+            if let reason = pauseReason() { status = reason; Diag.note("clutter: paused after notes: \(reason)"); return }
 
             status = "Sorting \(everything.count) items…"
+            progress(.sort, 0, 1, "Sorting \(everything.count) items…")
             let readScreenshots = NotesStore.shared.readScreenshots
             let found = await Task.detached(priority: .utility) { Self.categorise(everything, readScreenshots: readScreenshots) }.value
             (screenshots, shortVideos, burstExtras) = (found.screenshots, found.shortVideos, found.bursts)
@@ -169,8 +217,8 @@ final class Cleanup: ObservableObject {
             // Comparing pictures is the slow part, so it only runs on photos taken within a minute of each other.
             var groups: [[String]] = []
             for (index, run) in found.runs.enumerated() {
-                if let reason = pauseReason() { status = reason; return }
-                report(done: Int64(index), total: Int64(found.runs.count), "Comparing photos: \(index) of \(found.runs.count)")
+                if let reason = pauseReason() { status = reason; Diag.note("clutter: paused comparing: \(reason)"); return }
+                progress(.compare, index, found.runs.count, "Comparing photos: \(index) of \(found.runs.count)")
                 groups += await Task.detached(priority: .utility) { Self.group(run, sizes: sizeSnapshot) }.value
             }
             similar = groups
@@ -179,6 +227,7 @@ final class Cleanup: ObservableObject {
             await findBlurry(found.photos)
             saveResults()
             if status == nil || status?.hasPrefix("Checking") == true { status = nil }
+            Diag.note("clutter: done")
         }
     }
 
@@ -186,7 +235,10 @@ final class Cleanup: ObservableObject {
         running = false
         inBackground = false
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask { task.setTaskCompleted(success: true) }
+        if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask {
+            task.progress.completedUnitCount = task.progress.totalUnitCount
+            task.setTaskCompleted(success: true)
+        }
         #endif
         continued = nil
         if grace != .invalid { UIApplication.shared.endBackgroundTask(grace); grace = .invalid }
@@ -224,21 +276,31 @@ final class Cleanup: ObservableObject {
         guard running else { task.setTaskCompleted(success: true); return }
         continued = task
         inBackground = true
-        task.expirationHandler = { Task { @MainActor in Cleanup.shared.task?.cancel() } }
-        report(done: steps.done, total: steps.total, status ?? "Looking for clutter")
+        task.expirationHandler = {
+            Diag.note("clutter: iOS ended the background run")
+            Task { @MainActor in Cleanup.shared.task?.cancel() }
+        }
+        report()
     }
     #endif
 
-    /// iOS ends a background run whose progress stops moving, so every step is reported.
-    private func report(done: Int64, total: Int64, _ text: String) {
-        steps = (done, max(total, 1))
+    private func progress(_ stage: Stage, _ done: Int, _ total: Int, _ text: String) {
+        self.stage = (stage, done, max(total, 1), text)
+        report()
+    }
+
+    /// Sends progress to iOS. It never goes backwards, and moves at least a little each time, up to the end of the stage.
+    private func report() {
+        let (start, end) = stage.stage.range
+        let target = start + (end - start) * Int64(min(stage.done, stage.total)) / Int64(stage.total)
+        units = min(max(target, units + 1), max(end - 1, units))
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask {
-            task.progress.totalUnitCount = steps.total
-            task.progress.completedUnitCount = min(done, steps.total)
+            task.progress.totalUnitCount = Self.totalUnits
+            task.progress.completedUnitCount = units
             if Date().timeIntervalSince(lastTitle) > 1 {
                 lastTitle = Date()
-                task.updateTitle("Looking for clutter", subtitle: text)
+                task.updateTitle("Looking for clutter", subtitle: stage.text)
             }
         }
         #endif
@@ -268,10 +330,11 @@ final class Cleanup: ObservableObject {
         for (index, id) in todo.enumerated() {
             if let reason = pauseReason() {
                 status = reason
+                Diag.note("clutter: paused checking blur: \(reason)")
                 break
             }
             if index % 50 == 0 { status = "Checking for blur: \(index) of \(todo.count)" }
-            report(done: Int64(index), total: Int64(todo.count), "Checking for blur: \(index) of \(todo.count)")
+            progress(.blur, index, todo.count, "Checking for blur: \(index) of \(todo.count)")
             guard let score = await Task.detached(priority: .utility, operation: { Self.photoSharpness(id) }).value else { continue }
             sharpness[id] = score
             if index % 200 == 199 { saveSharpness() }
@@ -282,7 +345,7 @@ final class Cleanup: ObservableObject {
         for (index, id) in blurred.enumerated() {
             guard let score = sharpness[id] else { continue }
             if pauseReason() != nil { break }
-            report(done: Int64(index), total: Int64(blurred.count), "Looking for sharper Live Photo frames: \(index) of \(blurred.count)")
+            progress(.frames, index, blurred.count, "Looking for sharper Live Photo frames: \(index) of \(blurred.count)")
             if sharperFrames[id] == nil, let frame = await Self.bestLiveFrame(id), frame.score >= max(Self.blurLimit, score * Self.frameGain) {
                 sharperFrames[id] = frame.time
             } else if sharperFrames[id] == nil {
@@ -572,17 +635,17 @@ struct CleanupTab: View {
                         }
                     }
                     Section("Suggestions") {
-                        link("Similar photos", "Best of each set is labelled", groups: summary.similar, grouped: true)
-                        link("Screenshots already read", "Anything worth keeping is in Notes", groups: [summary.screenshots], grouped: false)
-                        link("Blurry photos", "No sharper Live Photo frame", groups: [summary.blurry], grouped: false)
+                        link("Similar photos", "Best of each set is labelled", groups: summary.similar, grouped: true, bytes: summary.bytes["similar"])
+                        link("Screenshots already read", "Anything worth keeping is in Notes", groups: [summary.screenshots], grouped: false, bytes: summary.bytes["screenshots"])
+                        link("Blurry photos", "No sharper Live Photo frame", groups: [summary.blurry], grouped: false, bytes: summary.bytes["blurry"])
                         if !cleanup.sharperFrames.isEmpty {
                             Button(cleanup.savingFrames ? "Saving sharper frames…" : "Save sharper frames for \(cleanup.sharperFrames.count) blurry Live Photos") {
                                 cleanup.saveSharperFrames()
                             }
                             .disabled(cleanup.savingFrames)
                         }
-                        link("Videos under 2 seconds", "Usually accidental", groups: [summary.shortVideos], grouped: false)
-                        link("Unpicked burst photos", "The burst's chosen photo stays", groups: [summary.bursts], grouped: false)
+                        link("Videos under 2 seconds", "Usually accidental", groups: [summary.shortVideos], grouped: false, bytes: summary.bytes["shortVideos"])
+                        link("Unpicked burst photos", "The burst's chosen photo stays", groups: [summary.bursts], grouped: false, bytes: summary.bytes["bursts"])
                     }
                 }
                 if let message = uploader.deleteMessage {
@@ -595,19 +658,19 @@ struct CleanupTab: View {
         }
     }
 
-    private func link(_ title: String, _ detail: String?, groups: [[String]], grouped: Bool) -> some View {
-        let offered = grouped ? groups.flatMap { $0.dropFirst() } : groups.flatMap { $0 }
-        let bytes = offered.compactMap { cleanup.sizes[$0] }.reduce(0, +)
+    private func link(_ title: String, _ detail: String?, groups: [[String]], grouped: Bool, bytes: Int64?) -> some View {
+        let count = grouped ? groups.reduce(0) { $0 + max($1.count - 1, 0) } : groups.reduce(0) { $0 + $1.count }
+        let bytes = bytes ?? 0
         return NavigationLink {
             PickView(uploader: uploader, title: title, groups: groups, grouped: grouped)
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                Text("\(offered.count) items · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))\(detail.map { " · \($0)" } ?? "")")
+                Text("\(count) items · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))\(detail.map { " · \($0)" } ?? "")")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .disabled(offered.isEmpty)
+        .disabled(count == 0)
     }
 }
 

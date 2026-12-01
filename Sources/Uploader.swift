@@ -706,7 +706,16 @@ final class Uploader: ObservableObject {
             }
         }
         let limit = UserDefaults.standard.integer(forKey: "batchLimit")
+        heartbeat = 0
+        let beat = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                Uploader.shared.heartbeat += 1
+                Uploader.shared.reportContinued()
+            }
+        }
         task = Task {
+            defer { beat.cancel() }
             do {
                 // The 20-second refresh keeps this current; waiting on another here delays the first file.
                 if manifest == nil { await refresh() }
@@ -742,12 +751,18 @@ final class Uploader: ObservableObject {
 
     private var lastContinuedTitle = Date.distantPast
 
+    /// Nudges the background progress while no bytes move: getting ready, an original downloading from iCloud,
+    /// a large video being checksummed. iOS ends (and marks failed) a background task whose progress stalls.
+    private var heartbeat: Int64 = 0
+    private static let heartbeatRoom: Int64 = 200_000
+
     private func reportContinued() {
         #if compiler(>=6.2)
-        guard #available(iOS 26.0, *), let task = continuedTask as? BGContinuedProcessingTask, batchTotal > 0 else { return }
-        // iOS ends a task whose progress stops moving, so count bytes: they move during a long video, files don't.
-        task.progress.totalUnitCount = max(bytesTotal, 1)
-        task.progress.completedUnitCount = min(bytesDone, bytesTotal)
+        guard #available(iOS 26.0, *), let task = continuedTask as? BGContinuedProcessingTask else { return }
+        // Counts bytes, since they move during a long video and files don't, plus the heartbeat for the quiet spells.
+        task.progress.totalUnitCount = max(bytesTotal, 1) + Self.heartbeatRoom
+        task.progress.completedUnitCount = min(bytesDone, bytesTotal) + min(heartbeat, Self.heartbeatRoom - 1)
+        guard batchTotal > 0 else { return }
         // Byte updates arrive many times a second; the title only needs one.
         guard Date().timeIntervalSince(lastContinuedTitle) > 1 else { return }
         lastContinuedTitle = Date()
