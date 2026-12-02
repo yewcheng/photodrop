@@ -59,8 +59,11 @@ struct ContentView: View {
         }
         // On the TabView, which never leaves the screen: inside a tab this restarts on every back-navigation.
         .task {
-            await uploader.loadLibrary()
-            NotesStore.shared.readNewScreenshots()
+            // The laptop check runs alongside the library read: one after the other kept "Send everything" greyed out for a long time.
+            Task {
+                await uploader.loadLibrary()
+                NotesStore.shared.readNewScreenshots() // only if automatic notes are on
+            }
             // Keeps "waiting on laptop" moving to "on desktop" while the app is open.
             while !Task.isCancelled {
                 await uploader.refresh()
@@ -188,7 +191,7 @@ private struct BackupTab: View {
                     uploader.resumeAuto()
                     uploader.start(ids: Set(ids))
                 }
-                .disabled(uploader.manifest == nil || uploader.scanning)
+                .disabled(uploader.manifest == nil || uploader.media.isEmpty) // the saved list is enough; the library check only adds new items
                 if !uploader.failed.isEmpty {
                     Button("Retry \(uploader.failed.count) failed") {
                         uploader.start(ids: Set(uploader.failed.keys))

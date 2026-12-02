@@ -113,6 +113,10 @@ final class NotesStore: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var lastError: String?
     @Published var useClaude: Bool { didSet { UserDefaults.standard.set(useClaude, forKey: "notesUseClaude") } }
+    /// Off by default: Apple's on-device model turned out slow and often wrong.
+    @Published var useApple: Bool { didSet { UserDefaults.standard.set(useApple, forKey: "notesUseApple") } }
+    /// Off by default: reading on every open slowed the app and got background sends stopped.
+    @Published var autoRead: Bool { didSet { UserDefaults.standard.set(autoRead, forKey: "notesAutoRead") } }
     @Published private(set) var hasKey = Keychain.read(Keychain.claudeKey) != nil
     private(set) var read: [String: ReadMark] = [:]
 
@@ -120,7 +124,7 @@ final class NotesStore: ObservableObject {
     /// The best reader this phone can use right now.
     var bestReader: Reader {
         if useClaude && hasKey { return .claude }
-        return AppleReader.available ? .apple : .rules
+        return useApple && AppleReader.available ? .apple : .rules
     }
     /// Screenshots read by something weaker than what's available now.
     var rereadableCount: Int { let best = bestReader; return read.values.filter { $0.by < best }.count }
@@ -136,6 +140,8 @@ final class NotesStore: ObservableObject {
 
     private init() {
         useClaude = UserDefaults.standard.bool(forKey: "notesUseClaude")
+        useApple = UserDefaults.standard.bool(forKey: "notesUseApple")
+        autoRead = UserDefaults.standard.bool(forKey: "notesAutoRead")
         notes = (try? JSONDecoder().decode([Note].self, from: Data(contentsOf: Self.notesURL))) ?? []
         read = (try? JSONDecoder().decode([String: ReadMark].self, from: Data(contentsOf: Self.readURL))) ?? [:]
         // Version 1 merged most screenshots into one note and kept status-bar text and card numbers: start again once.
@@ -161,7 +167,7 @@ final class NotesStore: ObservableObject {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { Keychain.delete(Keychain.claudeKey) } else { Keychain.write(Keychain.claudeKey, trimmed) }
         hasKey = !trimmed.isEmpty
-        if hasKey { useClaude = true }
+        if !hasKey { useClaude = false } // saving a key doesn't turn Claude on; that's the toggle's job
         lastError = nil
     }
 
@@ -179,8 +185,14 @@ final class NotesStore: ObservableObject {
     private(set) var readDone = 0
     private(set) var readTotal = 0
 
-    /// Reads any screenshots not read before. Safe to call often: it does nothing while already running.
+    /// Called when the app opens: reads new screenshots only if automatic notes are on.
     func readNewScreenshots() {
+        guard autoRead else { return }
+        readNow()
+    }
+
+    /// Reads any screenshots not read before. Safe to call often: it does nothing while already running.
+    func readNow() {
         Task { await readAll() }
     }
 
@@ -199,7 +211,13 @@ final class NotesStore: ObservableObject {
             var finished = 0
             for id in ids {
                 // In the background only as part of a clean-up run, which iOS lets carry on; otherwise iOS would stop it anyway.
-                guard UIApplication.shared.applicationState == .active || Cleanup.shared.inBackground, !Task.isCancelled else { break }
+                guard UIApplication.shared.applicationState == .active, !Task.isCancelled else { break }
+                // Sending comes first; reading carries on next time.
+                if Uploader.shared.running {
+                    status = nil
+                    lastError = "Paused while sending. Tap Read new screenshots again once sending is done."
+                    break
+                }
                 readDone = finished + batch.count
                 status = "Reading screenshots: \(finished + batch.count + 1) of \(ids.count)"
                 guard let shot = await Task.detached(priority: .utility, operation: { Self.readShot(id) }).value else { continue }
@@ -211,7 +229,7 @@ final class NotesStore: ObservableObject {
                 }
                 batch.append(shot)
             }
-            if !batch.isEmpty, UIApplication.shared.applicationState == .active || Cleanup.shared.inBackground { _ = await handle(batch) }
+            if !batch.isEmpty, UIApplication.shared.applicationState == .active, !Uploader.shared.running { _ = await handle(batch) }
             save()
         }
     }
@@ -884,6 +902,8 @@ struct NotesView: View {
                     }
                 }
                 Toggle("Show finished", isOn: $showDone)
+                Button(store.running ? "Reading screenshots…" : "Read new screenshots") { store.readNow() }
+                    .disabled(store.running)
                 if let status = store.status { Text(status).font(.caption).foregroundStyle(.secondary) }
                 if let error = store.lastError { Text(error).font(.caption).foregroundStyle(.red) }
             }
@@ -919,13 +939,19 @@ private struct ReadingSettings: View {
     var body: some View {
         Form {
             Section {
+                Toggle("Read new screenshots when the app opens", isOn: $store.autoRead)
+            } footer: {
+                Text("Off by default. Reading slows the app while it runs, and it pauses while photos are sending. You can always tap Read new screenshots in Notes.")
+            }
+            Section {
                 LabeledContent("Apple Intelligence", value: AppleReader.available ? "Ready" : "Not available")
+                Toggle("Use Apple Intelligence", isOn: $store.useApple).disabled(!AppleReader.available)
             } header: {
                 Text("On this phone, free")
             } footer: {
                 Text(AppleReader.available
-                     ? "Notes are made by Apple's on-device model: free, works offline, and nothing leaves the phone."
-                     : "\(AppleReader.unavailableReason) Until then, simpler built-in rules make the notes.")
+                     ? "Free and private, but slow and often wrong. Off, simple built-in rules make the notes; Claude below is the most accurate."
+                     : "\(AppleReader.unavailableReason) Simple built-in rules make the notes instead.")
             }
             Section {
                 SecureField(store.hasKey ? "Key saved. Paste a new one to replace it" : "Claude API key (sk-ant-…)", text: $key)
