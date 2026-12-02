@@ -50,9 +50,9 @@ final class Cleanup: ObservableObject {
         /// Each stage's share of the bar, out of 10,000.
         var range: (Int64, Int64) {
             switch self {
-            case .notes: return (0, 3000)
-            case .sort: return (3000, 3500)
-            case .compare: return (3500, 6000)
+            case .notes: return (0, 0)
+            case .sort: return (0, 1000)
+            case .compare: return (1000, 6000)
             case .blur: return (6000, 9500)
             case .frames: return (9500, 9990)
             }
@@ -161,7 +161,7 @@ final class Cleanup: ObservableObject {
 
     /// Battery is fine to use when asked: this only stops when the phone is low, unless it's plugged in.
     private func pauseReason() -> String? {
-        if Task.isCancelled { return "Paused. Tap Look again to carry on where it stopped." }
+        if Task.isCancelled { return Uploader.shared.running ? "Paused so sending can run. Tap Look again once sending is done." : "Paused. Tap Look again to carry on where it stopped." }
         let device = UIDevice.current
         guard device.batteryState != .charging, device.batteryState != .full else { return nil }
         if device.batteryLevel >= 0, device.batteryLevel < 0.2 { return "Paused to save battery (under 20%). Plug in or tap Look again to carry on." }
@@ -179,7 +179,7 @@ final class Cleanup: ObservableObject {
         let sizeSnapshot = sizes
         let everything = Set(uploader.media.map(\.id))
         units = 0
-        stage = (.notes, 0, 1, "Getting ready…")
+        stage = (.sort, 0, 1, "Getting ready…")
         Diag.note("clutter: start, \(everything.count) items")
         beginBackground()
         task = Task {
@@ -199,10 +199,8 @@ final class Cleanup: ObservableObject {
                 }
             }
             defer { heartbeat.cancel(); finish() }
-            // Screenshots are read into Notes first, so they can be suggested once their text is safe.
-            status = "Reading screenshots for notes…"
-            await NotesStore.shared.readAll()
-            if let reason = pauseReason() { status = reason; Diag.note("clutter: paused after notes: \(reason)"); return }
+            // Notes are no longer made here: running Apple's model in the background got the run, and sends, stopped by iOS.
+            // Screenshots already read into Notes are still suggested.
 
             status = "Sorting \(everything.count) items…"
             progress(.sort, 0, 1, "Sorting \(everything.count) items…")
@@ -594,7 +592,8 @@ struct CleanupTab: View {
                         Button("Stop looking", role: .destructive) { cleanup.stop() }
                     } else {
                         Button(cleanup.scanned ? "Look again" : "Look for clutter") { cleanup.scan(uploader) }
-                            .disabled(uploader.media.isEmpty)
+                            .disabled(uploader.media.isEmpty || uploader.running)
+                        if uploader.running { Text("Available once sending is done.").font(.caption).foregroundStyle(.secondary) }
                     }
                     if let status = cleanup.status ?? notes.status { Text(status).foregroundStyle(.secondary) }
                     if cleanup.inBackground { Text("Carries on if you leave the app. Progress shows on the Lock Screen.").font(.caption).foregroundStyle(.secondary) }

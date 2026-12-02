@@ -618,7 +618,7 @@ final class Uploader: ObservableObject {
 
     /// Called every 20 seconds while the app is open.
     func autoTick() {
-        guard UserDefaults.standard.bool(forKey: "autoBackup"), !running, !scanning, !stoppedByUser, autoBlockers.isEmpty else { return }
+        guard UserDefaults.standard.bool(forKey: "autoBackup"), !running, !media.isEmpty, !stoppedByUser, autoBlockers.isEmpty else { return }
         let ids = autoQueue
         if !ids.isEmpty { start(ids: ids) }
     }
@@ -663,6 +663,8 @@ final class Uploader: ObservableObject {
 
     func start(ids: Set<String>, resume: Bool = false) {
         guard !running, let base = baseURL else { return }
+        // Sending comes first: a clutter run alongside it competed for the same background time and memory.
+        if Cleanup.shared.running { Cleanup.shared.stop() }
         running = true
         Diag.note("start \(ids.count) items resume=\(resume) cool=\(UserDefaults.standard.bool(forKey: "coolMode"))")
         lastError = nil
