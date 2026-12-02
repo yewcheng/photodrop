@@ -574,6 +574,7 @@ struct CleanupTab: View {
     @ObservedObject var uploader: Uploader
     @ObservedObject private var cleanup = Cleanup.shared
     @ObservedObject private var notes = NotesStore.shared
+    @ObservedObject private var topics = TopicSorter.shared
 
     var body: some View {
         NavigationStack {
@@ -583,6 +584,13 @@ struct CleanupTab: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Label("Notes from screenshots", systemImage: "note.text")
                             Text(notes.status ?? "\(notes.notes.filter { !$0.done }.count) open · tasks, ideas and things to read")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    NavigationLink { TopicsView(uploader: uploader) } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Screenshots by topic", systemImage: "square.grid.2x2")
+                            Text(topics.status ?? "Games, trading ideas, and screenshots that are probably safe to delete")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -673,7 +681,7 @@ struct CleanupTab: View {
     }
 }
 
-private struct PickView: View {
+struct PickView: View {
     @ObservedObject var uploader: Uploader
     let title: String
     let groups: [[String]]
