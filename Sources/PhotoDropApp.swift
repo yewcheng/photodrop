@@ -545,6 +545,11 @@ private struct SettingsTab: View {
                 } footer: {
                     Text("Sends when the phone is charging, on Wi-Fi, and the desktop is reachable. It starts within seconds while the app is open. In the background, iOS decides when it runs, which may be overnight or not at all.")
                 }
+                Section {
+                    NavigationLink { DiagnosticsView() } label: { Label("Diagnostics", systemImage: "stethoscope") }
+                } footer: {
+                    Text("What the app did in recent runs, including why a background run stopped.")
+                }
             }
             .navigationTitle("Settings")
             // On the Form, not its row: a sheet on a row stopped responding when the row changed after pairing.
