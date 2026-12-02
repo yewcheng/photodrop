@@ -5,10 +5,19 @@ import Foundation
 enum Diag {
     private static let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("diag.log")
     private static let previousURL = url.deletingLastPathComponent().appendingPathComponent("diag-previous.log")
+    /// Recent runs kept on the phone too, for Settings > Diagnostics: the copy sent to the laptop is deleted once sent.
+    private static let historyURL = url.deletingLastPathComponent().appendingPathComponent("diag-history.log")
+    private static let historyLimit = 400_000
     private static let lock = NSLock()
 
     /// Call once at launch: keeps the last run's notes for sending and catches Objective-C exceptions.
     static func start() {
+        if let last = try? Data(contentsOf: url) {
+            var history = (try? Data(contentsOf: historyURL)) ?? Data()
+            history.append(last)
+            if history.count > historyLimit { history = history.suffix(historyLimit) } // oldest runs go first
+            try? history.write(to: historyURL, options: .atomic)
+        }
         try? FileManager.default.removeItem(at: previousURL)
         try? FileManager.default.moveItem(at: url, to: previousURL)
         NSSetUncaughtExceptionHandler { exception in
@@ -45,9 +54,53 @@ enum Diag {
         }
     }
 
+    /// Earlier runs and this one, oldest first, for showing on the phone.
+    static func recent() -> String {
+        lock.lock(); defer { lock.unlock() }
+        let history = (try? Data(contentsOf: historyURL)) ?? Data()
+        let current = (try? Data(contentsOf: url)) ?? Data()
+        return String(decoding: history + current, as: UTF8.self)
+    }
+
     /// The previous run's notes, once; nil if there were none.
     static func takePrevious() -> Data? {
         defer { try? FileManager.default.removeItem(at: previousURL) }
         return try? Data(contentsOf: previousURL)
+    }
+}
+
+import SwiftUI
+
+/// Settings > Diagnostics: the app's own notes, readable and shareable from the phone.
+struct DiagnosticsView: View {
+    @State private var text = ""
+    @State private var backgroundOnly = true
+
+    /// Lines about launches and background runs: sending, Look for clutter and notes.
+    private static let markers = [
+        "launch", "clutter:", "notes:", "start ", "register", "submit", "continued", "grace", "cancelled", "run error",
+        "EXCEPTION", "background",
+    ]
+
+    var body: some View {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        let shown = (backgroundOnly ? lines.filter { line in Self.markers.contains { line.contains($0) } } : lines).suffix(400)
+        List {
+            Section {
+                Toggle("Background runs only", isOn: $backgroundOnly)
+                ShareLink(item: shown.joined(separator: "\n")) { Label("Share these lines", systemImage: "square.and.arrow.up") }
+            } footer: {
+                Text("Newest at the bottom. Times are in UTC. Each run starts with a launch line. Screenshot or share this to report a problem.")
+            }
+            Section {
+                ForEach(Array(shown.enumerated()), id: \.offset) { _, line in
+                    Text(line).font(.caption.monospaced()).textSelection(.enabled)
+                        .foregroundStyle(line.contains("launch") ? Color.accentColor : Color.primary)
+                }
+            }
+        }
+        .navigationTitle("Diagnostics")
+        .task { text = await Task.detached(priority: .userInitiated) { Diag.recent() }.value }
+        .refreshable { text = await Task.detached(priority: .userInitiated) { Diag.recent() }.value }
     }
 }
