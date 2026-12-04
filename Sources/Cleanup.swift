@@ -213,12 +213,36 @@ final class Cleanup: ObservableObject {
             saveResults()
 
             // Comparing pictures is the slow part, so it only runs on photos taken within a minute of each other.
+            // Runs already compared are kept on disk, so a run iOS ends carries on where it stopped
+            // instead of starting the comparing again from the first photo.
+            var compared = await Task.detached(priority: .utility) { Self.loadCompared() }.value
+            let before = found.runs.filter { compared[Self.key($0)] != nil }.count
+            Diag.note("clutter: comparing, \(before) of \(found.runs.count) done before")
             var groups: [[String]] = []
+            var sinceSave = 0
             for (index, run) in found.runs.enumerated() {
-                if let reason = pauseReason() { status = reason; Diag.note("clutter: paused comparing: \(reason)"); return }
+                if let reason = pauseReason() {
+                    status = reason
+                    Diag.note("clutter: paused comparing at \(index) of \(found.runs.count): \(reason)")
+                    let snapshot = compared
+                    await Task.detached(priority: .utility) { Self.saveCompared(snapshot) }.value
+                    return
+                }
                 progress(.compare, index, found.runs.count, "Comparing photos: \(index) of \(found.runs.count)")
-                groups += await Task.detached(priority: .utility) { Self.group(run, sizes: sizeSnapshot) }.value
+                if let saved = compared[Self.key(run)] { groups += saved; continue }
+                let result = await Task.detached(priority: .utility) { Self.group(run, sizes: sizeSnapshot) }.value
+                compared[Self.key(run)] = result
+                groups += result
+                sinceSave += 1
+                if sinceSave >= 25 {
+                    sinceSave = 0
+                    let snapshot = compared
+                    Task.detached(priority: .utility) { Self.saveCompared(snapshot) }
+                }
             }
+            let current = Set(found.runs.map(Self.key))
+            let finished = compared.filter { current.contains($0.key) } // runs since changed or deleted drop out
+            await Task.detached(priority: .utility) { Self.saveCompared(finished) }.value
             similar = groups
             blurry = keepBlurry
             saveResults()
@@ -517,6 +541,20 @@ final class Cleanup: ObservableObject {
         }
         if run.count > 1 { found.runs.append(run) }
         return found
+    }
+
+    // MARK: Compared runs, kept between runs
+
+    private nonisolated static var comparedURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("compared.json")
+    }
+    /// A run is the same run while it starts on the same photo and has the same photos in it.
+    private nonisolated static func key(_ run: [String]) -> String { "\(run.first ?? "")|\(run.count)|\(run.last ?? "")" }
+    private nonisolated static func loadCompared() -> [String: [[String]]] {
+        (try? JSONDecoder().decode([String: [[String]]].self, from: Data(contentsOf: comparedURL))) ?? [:]
+    }
+    private nonisolated static func saveCompared(_ compared: [String: [[String]]]) {
+        if let data = try? JSONEncoder().encode(compared) { try? data.write(to: comparedURL, options: .atomic) }
     }
 
     /// Splits photos taken close together into groups that look alike, keeper first.
