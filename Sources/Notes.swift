@@ -206,18 +206,24 @@ final class NotesStore: ObservableObject {
             let ids = await Task.detached(priority: .utility) { Self.unreadScreenshots(skipping: done) }.value
             (readDone, readTotal) = (0, ids.count)
             guard !ids.isEmpty else { return }
+            // Carries on after the app is left. Apple's model may still be stopped by iOS in the background.
+            let job = BackgroundJob(title: "Reading screenshots") {}
+            defer { job.finish() }
             Diag.note("notes: reading \(ids.count) screenshots, claude=\(useClaude && hasKey)")
             var batch: [Shot] = []
             var finished = 0
             for id in ids {
-                // In the background only as part of a clean-up run, which iOS lets carry on; otherwise iOS would stop it anyway.
-                guard UIApplication.shared.applicationState == .active, !Task.isCancelled else { break }
-                // Sending comes first; reading carries on next time.
-                if Uploader.shared.running {
-                    status = nil
-                    lastError = "Paused while sending. Tap Read new screenshots again once sending is done."
+                // Sending comes first; wait for it rather than stop.
+                while Uploader.shared.running, !job.ended, !Task.isCancelled {
+                    status = "Waiting for sending to finish (\(finished + batch.count) of \(ids.count) read)"
+                    job.update(finished + batch.count, of: ids.count, "Waiting for sending to finish")
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+                if job.ended || Task.isCancelled {
+                    lastError = "Paused. Tap Read new screenshots to carry on."
                     break
                 }
+                job.update(finished + batch.count, of: ids.count, "\(finished + batch.count + 1) of \(ids.count)")
                 readDone = finished + batch.count
                 status = "Reading screenshots: \(finished + batch.count + 1) of \(ids.count)"
                 guard let shot = await Task.detached(priority: .utility, operation: { Self.readShot(id) }).value else { continue }
@@ -229,7 +235,7 @@ final class NotesStore: ObservableObject {
                 }
                 batch.append(shot)
             }
-            if !batch.isEmpty, UIApplication.shared.applicationState == .active, !Uploader.shared.running { _ = await handle(batch) }
+            if !batch.isEmpty, !job.ended, !Uploader.shared.running { _ = await handle(batch) }
             save()
         }
     }

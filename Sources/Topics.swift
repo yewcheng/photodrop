@@ -114,25 +114,36 @@ final class TopicSorter: ObservableObject {
         infos.values.filter { $0.topic == topic }.sorted { ($0.taken ?? .distantPast) > ($1.taken ?? .distantPast) }
     }
 
-    /// Sorts screenshots not sorted before, while the app is open. Pauses while photos are sending.
+    /// Sorts screenshots not sorted before. Carries on after the app is left, and waits while photos are sending.
     func sortNew() {
         guard !running, PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { return }
         running = true
         let done = Set(infos.keys)
         Task {
-            defer { running = false }
+            let job = BackgroundJob(title: "Sorting screenshots") {}
+            defer { job.finish(); running = false }
             let (ids, all) = await Task.detached(priority: .utility) { Self.screenshots(skipping: done) }.value
             infos = infos.filter { all.contains($0.key) } // deleted screenshots drop out
+            Diag.note("topics: sorting \(ids.count) screenshots")
+            var failed = 0
             for (index, id) in ids.enumerated() {
-                guard UIApplication.shared.applicationState == .active, !Uploader.shared.running else {
-                    status = Uploader.shared.running ? "Paused while sending. Tap Sort again once it's done." : "Paused. Tap Sort to carry on."
+                // Sending comes first; wait for it rather than stop, since it often starts by itself.
+                while Uploader.shared.running, !job.ended {
+                    status = "Waiting for sending to finish, then carrying on (\(index) of \(ids.count) done)"
+                    job.update(index, of: ids.count, "Waiting for sending to finish")
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+                if job.ended {
+                    status = "Paused at \(index) of \(ids.count). Tap Sort to carry on."
                     save()
                     return
                 }
                 status = "Sorting screenshots: \(index + 1) of \(ids.count)"
-                if let info = await Task.detached(priority: .utility, operation: { Self.sort(id) }).value { infos[id] = info }
+                job.update(index, of: ids.count, "\(index + 1) of \(ids.count)")
+                if let info = await Task.detached(priority: .utility, operation: { Self.sort(id) }).value { infos[id] = info } else { failed += 1 }
                 if index % 50 == 49 { save() }
             }
+            Diag.note("topics: done, \(failed) could not be read")
             status = nil
             save()
         }
@@ -160,7 +171,7 @@ final class TopicSorter: ObservableObject {
             let options = PHImageRequestOptions()
             options.isSynchronous = true
             options.deliveryMode = .highQualityFormat
-            options.isNetworkAccessAllowed = false
+            options.isNetworkAccessAllowed = true // screenshots kept only in iCloud would otherwise never sort
             var image: CGImage?
             PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 1600, height: 1600), contentMode: .aspectFit, options: options) { result, _ in
                 image = result?.cgImage
