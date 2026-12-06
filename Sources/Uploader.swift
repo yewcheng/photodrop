@@ -567,6 +567,7 @@ final class Uploader: ObservableObject {
                 request.httpMethod = "POST"
                 _ = try? await session.upload(for: request, from: notes)
             }
+            await sendDiag()
             if !running { lastError = nil }
         } catch is CancellationError {
             return
@@ -576,6 +577,28 @@ final class Uploader: ObservableObject {
             manifest = nil
             if !running { lastError = "Can't reach the laptop: \(error.localizedDescription)" }
         }
+    }
+
+    private var sendingDiag = false
+
+    /// Sends this run's new notes to the laptop (phone-diag.log there): at once when something goes wrong,
+    /// and on every refresh, so a problem in the background reaches the laptop without asking.
+    func sendDiag() async {
+        guard !sendingDiag, let base = baseURL, let (notes, mark) = Diag.takeUnsent() else { return }
+        sendingDiag = true
+        defer { sendingDiag = false }
+        // A little time to send even when the problem happened in the background.
+        let grace = UIApplication.shared.beginBackgroundTask(withName: "diag") {}
+        defer { if grace != .invalid { UIApplication.shared.endBackgroundTask(grace) } }
+        var request = URLRequest(url: base.appendingPathComponent("diag"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        for chunk in stride(from: 0, to: notes.count, by: 60_000) {
+            let part = notes.subdata(in: notes.startIndex + chunk ..< notes.startIndex + min(chunk + 60_000, notes.count))
+            guard let (_, response) = try? await session.upload(for: request, from: part),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { return } // tried again on the next refresh
+        }
+        Diag.markSent(mark)
     }
 
     func mediaURL(key: String) -> URL? {

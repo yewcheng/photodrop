@@ -37,6 +37,8 @@ final class Cleanup: ObservableObject {
     /// Set when iOS lets the run carry on outside the app.
     @Published private(set) var inBackground = false
     private(set) var sizes: [String: Int64] = [:]
+    /// Why each similar set's keeper was picked ("sharpest", "eyes open"…), keyed by the keeper.
+    @Published private(set) var bestReasons: [String: String] = [:]
     private var task: Task<Void, Never>?
     private var continued: AnyObject? // BGContinuedProcessingTask, untyped because stored properties can't be availability-gated
     private var grace = UIBackgroundTaskIdentifier.invalid
@@ -69,6 +71,8 @@ final class Cleanup: ObservableObject {
         var sharperFrames: [String: Double]
         var sizes: [String: Int64]
         var date: Date
+        /// Why each similar set's keeper was picked, keyed by the keeper.
+        var bestReasons: [String: String]?
     }
     private nonisolated static var savedURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("clutter.json")
@@ -84,6 +88,7 @@ final class Cleanup: ObservableObject {
             guard let saved else { return }
             (similar, screenshots, shortVideos, burstExtras, blurry, sharperFrames, sizes) =
                 (saved.similar, saved.screenshots, saved.shortVideos, saved.burstExtras, saved.blurry, saved.sharperFrames, saved.sizes)
+            bestReasons = saved.bestReasons ?? [:]
             lastRun = saved.date
             scanned = true
             refreshSummary(Uploader.shared)
@@ -93,7 +98,7 @@ final class Cleanup: ObservableObject {
     private func saveResults() {
         refreshSummary(Uploader.shared)
         let saved = Saved(similar: similar, screenshots: screenshots, shortVideos: shortVideos, burstExtras: burstExtras,
-                          blurry: blurry, sharperFrames: sharperFrames, sizes: sizes, date: lastRun ?? Date())
+                          blurry: blurry, sharperFrames: sharperFrames, sizes: sizes, date: lastRun ?? Date(), bestReasons: bestReasons)
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(saved) { try? data.write(to: Self.savedURL, options: .atomic) }
         }
@@ -219,6 +224,7 @@ final class Cleanup: ObservableObject {
             let before = found.runs.filter { compared[Self.key($0)] != nil }.count
             Diag.note("clutter: comparing, \(before) of \(found.runs.count) done before")
             var groups: [[String]] = []
+            var reasons: [String: String] = [:]
             var sinceSave = 0
             for (index, run) in found.runs.enumerated() {
                 if let reason = pauseReason() {
@@ -229,10 +235,15 @@ final class Cleanup: ObservableObject {
                     return
                 }
                 progress(.compare, index, found.runs.count, "Comparing photos: \(index) of \(found.runs.count)")
-                if let saved = compared[Self.key(run)] { groups += saved; continue }
+                if let saved = compared[Self.key(run)] {
+                    groups += saved.groups
+                    reasons.merge(saved.reasons) { a, _ in a }
+                    continue
+                }
                 let result = await Task.detached(priority: .utility) { Self.group(run, sizes: sizeSnapshot) }.value
                 compared[Self.key(run)] = result
-                groups += result
+                groups += result.groups
+                reasons.merge(result.reasons) { a, _ in a }
                 sinceSave += 1
                 if sinceSave >= 25 {
                     sinceSave = 0
@@ -244,6 +255,7 @@ final class Cleanup: ObservableObject {
             let finished = compared.filter { current.contains($0.key) } // runs since changed or deleted drop out
             await Task.detached(priority: .utility) { Self.saveCompared(finished) }.value
             similar = groups
+            bestReasons = reasons
             blurry = keepBlurry
             saveResults()
             await findBlurry(found.photos)
@@ -546,19 +558,23 @@ final class Cleanup: ObservableObject {
     // MARK: Compared runs, kept between runs
 
     private nonisolated static var comparedURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("compared.json")
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("compared-2.json") // 2: groups now ranked by quality, with reasons
     }
     /// A run is the same run while it starts on the same photo and has the same photos in it.
     private nonisolated static func key(_ run: [String]) -> String { "\(run.first ?? "")|\(run.count)|\(run.last ?? "")" }
-    private nonisolated static func loadCompared() -> [String: [[String]]] {
-        (try? JSONDecoder().decode([String: [[String]]].self, from: Data(contentsOf: comparedURL))) ?? [:]
+    struct Ranked: Codable, Sendable {
+        var groups: [[String]]
+        var reasons: [String: String]
     }
-    private nonisolated static func saveCompared(_ compared: [String: [[String]]]) {
+    private nonisolated static func loadCompared() -> [String: Ranked] {
+        (try? JSONDecoder().decode([String: Ranked].self, from: Data(contentsOf: comparedURL))) ?? [:]
+    }
+    private nonisolated static func saveCompared(_ compared: [String: Ranked]) {
         if let data = try? JSONEncoder().encode(compared) { try? data.write(to: comparedURL, options: .atomic) }
     }
 
     /// Splits photos taken close together into groups that look alike, keeper first.
-    private nonisolated static func group(_ run: [String], sizes: [String: Int64]) -> [[String]] {
+    private nonisolated static func group(_ run: [String], sizes: [String: Int64]) -> Ranked {
         var groups: [[String]] = []
         var current: [String] = []
         var previous: VNFeaturePrintObservation?
@@ -576,16 +592,87 @@ final class Cleanup: ObservableObject {
             previous = print
         }
         if current.count > 1 { groups.append(current) }
-        let favourites = Set(groups.flatMap { $0 }.filter {
-            PHAsset.fetchAssets(withLocalIdentifiers: [$0], options: nil).firstObject?.isFavorite == true
-        })
-        // Keep a favourite, else the biggest file: the sharpest shot compresses least.
-        return groups.map { group in
-            group.sorted { a, b in
-                if favourites.contains(a) != favourites.contains(b) { return favourites.contains(a) }
-                return (sizes[a] ?? 0) > (sizes[b] ?? 0)
-            }
+        var reasons: [String: String] = [:]
+        let ranked = groups.map { group -> [String] in
+            let (order, reason) = rank(group, sizes: sizes)
+            reasons[order[0]] = reason
+            return order
         }
+        return Ranked(groups: ranked, reasons: reasons)
+    }
+
+    // MARK: Picking the best of a similar set
+
+    private struct Quality {
+        var favourite = false
+        /// Worst face in the shot (0 to 1): a group photo is only as good as its blinking person. nil: no faces.
+        var faces: Double?
+        /// Apple's overall look score (-1 to 1, iOS 18 and later), lowered for accidental shots.
+        var look: Double?
+        var sharpness = 0.0
+        var size: Int64 = 0
+    }
+
+    /// Keeper first, then the rest. Favourite, then faces, then overall look, then sharpness, then file size:
+    /// each step only keeps photos close to its best, and the step that settles it is the reason shown.
+    private nonisolated static func rank(_ group: [String], sizes: [String: Int64]) -> ([String], String) {
+        var quality: [String: Quality] = [:]
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: group, options: nil)
+        assets.enumerateObjects { asset, _, _ in
+            var q = measure(asset)
+            q.size = sizes[asset.localIdentifier] ?? 0
+            quality[asset.localIdentifier] = q
+        }
+        var left = group.filter { quality[$0] != nil }
+        guard left.count > 1 else { return (group, "biggest file") }
+        func narrow(_ value: (Quality) -> Double?, within margin: Double) -> Bool {
+            let values = left.compactMap { id in value(quality[id]!).map { (id, $0) } }
+            guard values.count == left.count, let best = values.map(\.1).max() else { return false }
+            let kept = values.filter { $0.1 >= best - margin }.map(\.0)
+            let narrowed = kept.count < left.count
+            left = kept
+            return narrowed && kept.count == 1
+        }
+        var reason = "biggest file"
+        if narrow({ $0.favourite ? 1 : 0 }, within: 0.5) { reason = "favourite" }
+        else if narrow({ $0.faces }, within: 0.08) { reason = "best faces" }
+        else if narrow({ $0.look }, within: 0.1) { reason = "best looking" }
+        else if narrow({ q in q.sharpness > 0 ? log(q.sharpness) : nil }, within: 0.15) { reason = "sharpest" }
+        let keeper = left.max { (quality[$0]?.size ?? 0) < (quality[$1]?.size ?? 0) } ?? group[0]
+        let rest = group.filter { $0 != keeper }.sorted { (quality[$0]?.size ?? 0) > (quality[$1]?.size ?? 0) }
+        return ([keeper] + rest, reason)
+    }
+
+    private nonisolated static func measure(_ asset: PHAsset) -> Quality {
+        autoreleasepool {
+            var q = Quality(favourite: asset.isFavorite)
+            let options = PHImageRequestOptions()
+            options.isSynchronous = true
+            options.deliveryMode = .highQualityFormat
+            options.resizeMode = .fast
+            options.isNetworkAccessAllowed = false
+            var image: CGImage?
+            PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 768, height: 768), contentMode: .aspectFit, options: options) { result, _ in
+                image = result?.cgImage
+            }
+            guard let image else { return q }
+            q.sharpness = sharpness(of: image)
+            let handler = VNImageRequestHandler(cgImage: image)
+            let faces = VNDetectFaceCaptureQualityRequest()
+            try? handler.perform([faces])
+            let scores = (faces.results ?? []).compactMap { $0.faceCaptureQuality.map(Double.init) }
+            q.faces = scores.min()
+            if #available(iOS 18.0, *) { q.look = lookScore(image) }
+            return q
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private nonisolated static func lookScore(_ image: CGImage) -> Double? {
+        let request = VNCalculateImageAestheticsScoresRequest()
+        try? VNImageRequestHandler(cgImage: image).perform([request])
+        guard let result = request.results?.first as? VNImageAestheticsScoresObservation else { return nil }
+        return Double(result.overallScore) - (result.isUtility ? 1 : 0)
     }
 
     private nonisolated static func featurePrint(_ id: String) -> VNFeaturePrintObservation? {
@@ -729,13 +816,46 @@ struct PickView: View {
     @State private var chosen: Set<String> = []
     @State private var viewing: Viewing?
     @State private var confirming = false
+    /// Extras that are exact copies of their group's keeper: same pixel size and same file size.
+    @State private var duplicates: Set<String> = []
 
     private struct Viewing: Identifiable { let id: String }
+
+    private func keepBest(_ group: [String]) { chosen.formUnion(group.dropFirst()) }
+    private func isKeptBest(_ group: [String]) -> Bool { group.count > 1 && chosen.isSuperset(of: group.dropFirst()) && !chosen.contains(group[0]) }
+
+    private nonisolated static func findDuplicates(_ groups: [[String]], sizes: [String: Int64]) -> Set<String> {
+        var found = Set<String>()
+        for group in groups where group.count > 1 {
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: group, options: nil)
+            var dims: [String: (Int, Int)] = [:]
+            assets.enumerateObjects { asset, _, _ in dims[asset.localIdentifier] = (asset.pixelWidth, asset.pixelHeight) }
+            guard let keeper = dims[group[0]], let keeperSize = sizes[group[0]], keeperSize > 0 else { continue }
+            for id in group.dropFirst() where dims[id].map({ $0 == keeper }) == true && sizes[id] == keeperSize {
+                found.insert(id)
+            }
+        }
+        return found
+    }
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 ForEach(groups.indices, id: \.self) { index in
+                    if grouped, groups[index].count > 1 {
+                        let group = groups[index]
+                        let copies = group.dropFirst().filter(duplicates.contains).count
+                        HStack {
+                            Text("\(group.count) photos" + (copies > 0 ? " · \(copies) exact \(copies == 1 ? "copy" : "copies")" : ""))
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button(isKeptBest(group) ? "Undo" : "Keep best") {
+                                if isKeptBest(group) { chosen.subtract(group) } else { keepBest(group) }
+                            }
+                            .font(.caption.bold())
+                        }
+                        .padding(.horizontal)
+                    }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 2)], spacing: 2) {
                         ForEach(groups[index], id: \.self) { id in
                             Thumbnail(id: id, side: 300)
@@ -743,7 +863,7 @@ struct PickView: View {
                                 .overlay(alignment: .topTrailing) { MarkButton(id: id, chosen: $chosen) }
                                 .overlay(alignment: .bottomLeading) {
                                     if grouped && id == groups[index].first {
-                                        Text("Best").font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 2)
+                                        Text(Cleanup.shared.bestReasons[id].map { "Best: \($0)" } ?? "Best").font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 2)
                                             .background(.ultraThinMaterial, in: Capsule()).padding(4)
                                     }
                                 }
@@ -759,15 +879,32 @@ struct PickView: View {
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .top) {
             // The result of the last delete, here too: otherwise a refusal is only shown a screen back.
-            Text(uploader.deleteMessage ?? "Tap to view. Tap the circle to mark for deletion.")
+            Text(uploader.deleteMessage ?? (grouped ? "Keep best marks the rest of a group. Select does every group at once." : "Tap to view. Tap the circle to mark for deletion."))
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(6).background(.bar)
         }
         .toolbar {
-            Button("Delete \(chosen.count)", role: .destructive) { confirming = true }
-                .disabled(chosen.isEmpty)
+            if grouped {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Menu("Select") {
+                        Button("Keep best in every group") { groups.forEach(keepBest) }
+                        Button("Exact copies only (\(duplicates.count))") { chosen.formUnion(duplicates) }
+                            .disabled(duplicates.isEmpty)
+                        Button("Clear", role: .destructive) { chosen = [] }
+                    }
+                }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Delete \(chosen.count)", role: .destructive) { confirming = true }
+                    .disabled(chosen.isEmpty)
+            }
+        }
+        .task(id: groups.count) {
+            guard grouped else { return }
+            let (groups, sizes) = (groups, Cleanup.shared.sizes)
+            duplicates = await Task.detached(priority: .userInitiated) { Self.findDuplicates(groups, sizes: sizes) }.value
         }
         .fullScreenCover(item: $viewing) { start in
-            MediaViewer(ids: groups.flatMap { $0 }, current: start.id, chosen: $chosen)
+            MediaViewer(ids: MediaViewer.around(start.id, in: groups.flatMap { $0 }), current: start.id, chosen: $chosen)
         }
         .confirmationDialog("Delete \(chosen.count) items from this phone?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Delete \(chosen.count)", role: .destructive) {
@@ -810,6 +947,12 @@ private struct MediaViewer: View {
     @Binding var chosen: Set<String>
     @Environment(\.dismiss) private var dismiss
 
+    /// A page for every photo in a long list (thousands) made opening slow, so only those near the tapped one.
+    static func around(_ id: String, in all: [String]) -> [String] {
+        guard let index = all.firstIndex(of: id) else { return [id] }
+        return Array(all[max(0, index - 15)..<min(all.count, index + 16)])
+    }
+
     var body: some View {
         let marked = chosen.contains(current)
         NavigationStack {
@@ -838,6 +981,15 @@ private struct MediaViewer: View {
             }
         }
         .preferredColorScheme(.dark)
+        // Black from the first frame: the cover used to slide up white and only then turn dark.
+        .background(Color.black.ignoresSafeArea())
+        .modifier(BlackPresentation())
+    }
+}
+
+private struct BlackPresentation: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, *) { content.presentationBackground(.black) } else { content }
     }
 }
 
@@ -846,6 +998,25 @@ private struct FullMedia: View {
     let id: String
     @State private var image: UIImage?
     @State private var player: AVPlayer?
+
+    init(id: String) {
+        self.id = id
+        // The grid's thumbnail is already on hand, so show it at once while the full picture loads.
+        _image = State(initialValue: Self.quick(id))
+    }
+
+    private static func quick(_ id: String) -> UIImage? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject, asset.mediaType == .image else { return nil }
+        let options = PHImageRequestOptions()
+        options.isSynchronous = true
+        options.deliveryMode = .fastFormat
+        options.isNetworkAccessAllowed = false
+        var result: UIImage?
+        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 300, height: 300), contentMode: .aspectFit, options: options) { image, _ in
+            result = image
+        }
+        return result
+    }
 
     var body: some View {
         ZStack {
