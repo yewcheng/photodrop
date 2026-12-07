@@ -325,18 +325,46 @@ final class Uploader: ObservableObject {
     /// Checksum-confirmed on the desktop, so safe to offer for deletion.
     var backedUp: Set<String> { Set(deletablePhotos).union(deletableVideos) }
 
+    /// Desktop copies confirmed present just now, by key: marking photos checks them ahead,
+    /// so pressing Delete can go straight to iOS's prompt instead of waiting on the laptop.
+    private var presentAt: [String: Date] = [:]
+
+    /// Asks the laptop about these items' copies, ahead of a delete. Quiet if it can't be reached.
+    func precheck(ids: Set<String>) async {
+        let keys = media.filter { ids.contains($0.id) }.flatMap { $0.keys.compactMap { $0 } }
+        let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > 120 }) ?? true }
+        guard !stale.isEmpty else { return }
+        _ = try? await checkPresent(stale)
+    }
+
+    @discardableResult
+    private func checkPresent(_ keys: [String]) async throws -> Set<String> {
+        guard let base = baseURL else { throw URLError(.notConnectedToInternet) }
+        var request = URLRequest(url: base.appendingPathComponent("still-there"))
+        request.httpMethod = "POST"
+        request.httpBody = try JSONEncoder().encode(keys)
+        let (data, response) = try await session.data(for: request)
+        try Self.check(response)
+        let present = Set(try JSONDecoder().decode([String].self, from: data))
+        let now = Date()
+        for key in keys { if present.contains(key) { presentAt[key] = now } else { presentAt[key] = nil } }
+        return present
+    }
+
     func deleteFromPhone(ids: Set<String>) async {
-        guard let base = baseURL else { return }
+        guard baseURL != nil else { return }
         let items = media.filter { ids.contains($0.id) }
         do {
-            Diag.note("delete: asking laptop about \(items.count) items")
             // Ask again right now: the database says it was verified, this says it's still there.
-            var request = URLRequest(url: base.appendingPathComponent("still-there"))
-            request.httpMethod = "POST"
-            request.httpBody = try JSONEncoder().encode(items.flatMap { $0.keys.compactMap { $0 } })
-            let (data, response) = try await session.data(for: request)
-            try Self.check(response)
-            let present = Set(try JSONDecoder().decode([String].self, from: data))
+            // Copies confirmed in the last two minutes (while marking) aren't asked about again.
+            let keys = items.flatMap { $0.keys.compactMap { $0 } }
+            let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > 120 }) ?? true }
+            Diag.note("delete: \(items.count) items, asking laptop about \(stale.count) keys")
+            if !stale.isEmpty {
+                deleteMessage = "Checking the desktop still has them…"
+                try await checkPresent(stale)
+            }
+            let present = Set(keys.filter { presentAt[$0] != nil })
             let safe = items.filter { $0.keys.allSatisfy { $0.map(present.contains) == true } }.map(\.id)
             guard !safe.isEmpty else {
                 deleteMessage = "Nothing deleted: the desktop must be reachable so its copies can be confirmed."
