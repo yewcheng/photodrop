@@ -348,7 +348,12 @@ final class Uploader: ObservableObject {
             Diag.note("delete: iOS finished")
             let kept = items.count - safe.count
             deleteMessage = "Moved \(safe.count) to Recently Deleted." + (kept > 0 ? " Kept \(kept) not confirmed on the desktop." : "")
-            await loadLibrary()
+            // Only drop what was deleted: re-reading the whole library here took minutes on a big one.
+            let gone = Set(safe)
+            media.removeAll { gone.contains($0.id) }
+            updateCounts()
+            let snapshot = media
+            Task.detached(priority: .utility) { Self.saveCache(snapshot) }
         } catch let error as NSError where error.domain == PHPhotosErrorDomain && error.code == PHPhotosError.userCancelled.rawValue {
             deleteMessage = "Nothing deleted."
         } catch {
@@ -686,8 +691,7 @@ final class Uploader: ObservableObject {
 
     func start(ids: Set<String>, resume: Bool = false) {
         guard !running, let base = baseURL else { return }
-        // Sending comes first: a clutter run alongside it competed for the same background time and memory.
-        if Cleanup.shared.running { Cleanup.shared.stop() }
+        // Clean-up jobs carry on alongside: they only read photos on the phone, and each keeps its progress moving.
         running = true
         Diag.note("start \(ids.count) items resume=\(resume) cool=\(UserDefaults.standard.bool(forKey: "coolMode"))")
         lastError = nil

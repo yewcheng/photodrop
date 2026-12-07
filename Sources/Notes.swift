@@ -213,8 +213,8 @@ final class NotesStore: ObservableObject {
             var batch: [Shot] = []
             var finished = 0
             for id in ids {
-                // Sending comes first; wait for it rather than stop.
-                while Uploader.shared.running, !job.ended, !Task.isCancelled {
+                // Apple's model is heavy, so it waits for sending; the rules reader runs alongside.
+                while useApple, Uploader.shared.running, !job.ended, !Task.isCancelled {
                     status = "Waiting for sending to finish (\(finished + batch.count) of \(ids.count) read)"
                     job.update(finished + batch.count, of: ids.count, "Waiting for sending to finish")
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -235,7 +235,7 @@ final class NotesStore: ObservableObject {
                 }
                 batch.append(shot)
             }
-            if !batch.isEmpty, !job.ended, !Uploader.shared.running { _ = await handle(batch) }
+            if !batch.isEmpty, !job.ended, !(useApple && Uploader.shared.running) { _ = await handle(batch) }
             save()
         }
     }
