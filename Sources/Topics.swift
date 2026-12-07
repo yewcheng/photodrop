@@ -32,12 +32,31 @@ private struct TopicRule: Sendable {
 private enum Rules {
     // shortcut: word lists tuned by eye; add a game or topic here to have it recognised.
     static let topics: [TopicRule] = [
-        TopicRule(name: "Clash Royale", kind: .game, names: ["clash royale", "supercell"],
+        // Words are matched inside the text, so short or everyday ones (rank, gold, ling) are left out on purpose.
+        TopicRule(name: "Clash Royale", kind: .game, names: ["clash royale", "supercell", "pass royale"],
                   words: ["trophies", "trophy road", "elixir", "king tower", "princess tower", "arena", "clan", "crowns",
-                          "chest", "pass royale", "2v2", "challenge", "legendary arena", "king level", "battle log", "deck"]),
-        TopicRule(name: "Mobile Legends", kind: .game, names: ["mobile legends", "mlbb", "moonton"],
+                          "chest", "2v2", "challenge", "legendary arena", "king level", "battle log", "deck",
+                          // upgrades and rewards
+                          "card level", "star level", "evolution", "evolved", "champion", "gems",
+                          "magic item", "wild card", "book of", "elite wild", "star points", "lucky drop", "level up",
+                          "mastery", "emote", "tower skin", "path of legends", "ultimate champion",
+                          // cards that show up on upgrade screens
+                          "hog rider", "mega knight", "pekka", "p.e.k.k.a", "goblin", "skeleton", "musketeer", "valkyrie",
+                          "golem", "balloon", "princess", "electro", "inferno",
+                          "lumberjack", "bandit", "royal ghost", "archer queen", "golden knight", "skeleton king",
+                          "mighty miner", "little prince", "fireball", "the log", "tornado"]),
+        TopicRule(name: "Mobile Legends", kind: .game, names: ["mobile legends", "mlbb", "moonton", "bang bang"],
                   words: ["mvp", "savage", "maniac", "mythic", "kda", "classic", "ranked", "grandmaster", "epic",
-                          "legend", "emblem", "battle points", "diamonds", "hero", "lord", "turtle", "gold lane", "exp lane"]),
+                          "legend", "emblem", "battle points", "diamonds", "hero", "lord", "turtle", "gold lane", "exp lane",
+                          // skins, upgrades and rewards
+                          "skin", "starlight", "collector", "lightborn", "zodiac", "fragments",
+                          "elimination", "upgraded", "unlocked", "honor", "credit score", "winning streak",
+                          "hero power", "glory", "immortal", "magic wheel", "lucky box",
+                          // heroes
+                          "layla", "miya", "alucard", "zilong", "tigreal", "franco", "fanny", "gusion", "lancelot",
+                          "hayabusa", "granger", "kagura", "harith", "lesley", "beatrix",
+                          "brody", "yve", "valentina", "xavier", "julian", "fredrinn", "aamon",
+                          "esmeralda", "khufra", "mathilda", "angela", "rafaela", "floryn", "wanwan"]),
         TopicRule(name: "Clash of Clans", kind: .game, names: ["clash of clans"],
                   words: ["town hall", "builder", "gold mine", "elixir collector", "clan war", "barbarian", "attack log"]),
     ]
@@ -45,7 +64,8 @@ private enum Rules {
     static let achievementWords = [
         "victory", "mvp", "savage", "maniac", "rank up", "promoted", "new record", "personal best", "unlocked",
         "achievement", "champion", "3 crowns", "three crowns", "win streak", "winner", "legendary", "mythic glory",
-        "new season", "reward", "level up", "new arena",
+        "new season", "reward", "level up", "new arena", "upgraded", "evolution", "new skin",
+        "skin unlocked", "max level", "star level", "elite", "collector", "lightborn", "immortal", "glory",
     ]
 
     static let tradingWords = [
@@ -82,6 +102,8 @@ final class TopicSorter: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var status: String?
 
+    private static let rulesVersion = 2
+
     private nonisolated static var url: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("topics.json")
     }
@@ -91,7 +113,13 @@ final class TopicSorter: ObservableObject {
             let loaded = await Task.detached(priority: .utility) {
                 (try? JSONDecoder().decode([String: ShotInfo].self, from: Data(contentsOf: Self.url))) ?? [:]
             }.value
-            if infos.isEmpty { infos = loaded }
+            var kept = loaded
+            // Rules changed: screenshots left unsorted or marked "little text" are looked at again.
+            if UserDefaults.standard.integer(forKey: "topicRules") < Self.rulesVersion {
+                kept = kept.filter { $0.value.kind != .other && $0.value.topic != "Little or no text" }
+                UserDefaults.standard.set(Self.rulesVersion, forKey: "topicRules")
+            }
+            if infos.isEmpty { infos = kept }
         }
     }
 
@@ -127,12 +155,6 @@ final class TopicSorter: ObservableObject {
             Diag.note("topics: sorting \(ids.count) screenshots")
             var failed = 0
             for (index, id) in ids.enumerated() {
-                // Sending comes first; wait for it rather than stop, since it often starts by itself.
-                while Uploader.shared.running, !job.ended {
-                    status = "Waiting for sending to finish, then carrying on (\(index) of \(ids.count) done)"
-                    job.update(index, of: ids.count, "Waiting for sending to finish")
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                }
                 if job.ended {
                     status = "Paused at \(index) of \(ids.count). Tap Sort to carry on."
                     save()
@@ -144,8 +166,62 @@ final class TopicSorter: ObservableObject {
                 if index % 50 == 49 { save() }
             }
             Diag.note("topics: done, \(failed) could not be read")
+            // Screenshots with too little readable text often look just like ones already recognised (same game screens).
+            let games = Dictionary(grouping: infos.values.filter { $0.kind == .game }, by: \.topic).mapValues { $0.map(\.id) }
+            let unsure = infos.values.filter { $0.kind == .other || $0.topic == "Little or no text" }.map(\.id)
+            if !games.isEmpty, !unsure.isEmpty, !job.ended {
+                status = "Matching screenshots that look like your games…"
+                job.update(ids.count, of: ids.count, "Matching look-alike screenshots")
+                let matched = await Task.detached(priority: .utility) { Self.lookAlikes(unsure, games: games) }.value
+                for (id, game) in matched {
+                    guard let old = infos[id] else { continue }
+                    infos[id] = ShotInfo(id: id, taken: old.taken, topic: game, kind: .game, achievement: old.achievement)
+                }
+                Diag.note("topics: \(matched.count) of \(unsure.count) matched by look")
+            }
             status = nil
             save()
+        }
+    }
+
+    /// Each unsure screenshot's game, when it looks close to that game's recognised screenshots.
+    private nonisolated static func lookAlikes(_ unsure: [String], games: [String: [String]]) -> [String: String] {
+        // Up to 40 examples per game keeps this quick.
+        var examples: [(String, VNFeaturePrintObservation)] = []
+        for (game, ids) in games {
+            for id in ids.prefix(40) { if let print = featurePrint(id) { examples.append((game, print)) } }
+        }
+        guard !examples.isEmpty else { return [:] }
+        var found: [String: String] = [:]
+        for id in unsure {
+            guard let print = featurePrint(id) else { continue }
+            var best: (String, Float)?
+            for (game, example) in examples {
+                var distance: Float = .infinity
+                try? example.computeDistance(&distance, to: print)
+                if distance < (best?.1 ?? .infinity) { best = (game, distance) }
+            }
+            // shortcut: threshold tuned by eye; lower it if other screenshots get pulled into a game.
+            if let best, best.1 < 0.5 { found[id] = best.0 }
+        }
+        return found
+    }
+
+    private nonisolated static func featurePrint(_ id: String) -> VNFeaturePrintObservation? {
+        autoreleasepool {
+            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
+            let options = PHImageRequestOptions()
+            options.isSynchronous = true
+            options.deliveryMode = .fastFormat
+            options.isNetworkAccessAllowed = false
+            var image: CGImage?
+            PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 360, height: 360), contentMode: .aspectFit, options: options) { result, _ in
+                image = result?.cgImage
+            }
+            guard let image else { return nil }
+            let request = VNGenerateImageFeaturePrintRequest()
+            try? VNImageRequestHandler(cgImage: image).perform([request])
+            return request.results?.first as? VNFeaturePrintObservation
         }
     }
 
@@ -321,7 +397,7 @@ struct TopicsView: View {
         List {
             Section {
                 Button(sorter.running ? "Sorting…" : sorter.infos.isEmpty ? "Sort my screenshots" : "Sort new screenshots") { sorter.sortNew() }
-                    .disabled(sorter.running || uploader.running)
+                    .disabled(sorter.running)
                 if let status = sorter.status { Text(status).font(.caption).foregroundStyle(.secondary) }
             } footer: {
                 Text("Works out what each screenshot is about from its text and layout, on this phone, without AI. Runs while the app is open and pauses while photos are sending.")

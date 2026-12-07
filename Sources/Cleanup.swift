@@ -166,7 +166,7 @@ final class Cleanup: ObservableObject {
 
     /// Battery is fine to use when asked: this only stops when the phone is low, unless it's plugged in.
     private func pauseReason() -> String? {
-        if Task.isCancelled { return Uploader.shared.running ? "Paused so sending can run. Tap Look again once sending is done." : "Paused. Tap Look again to carry on where it stopped." }
+        if Task.isCancelled { return "Paused. Tap Look again to carry on where it stopped." }
         let device = UIDevice.current
         guard device.batteryState != .charging, device.batteryState != .full else { return nil }
         if device.batteryLevel >= 0, device.batteryLevel < 0.2 { return "Paused to save battery (under 20%). Plug in or tap Look again to carry on." }
@@ -725,8 +725,7 @@ struct CleanupTab: View {
                         Button("Stop looking", role: .destructive) { cleanup.stop() }
                     } else {
                         Button(cleanup.scanned ? "Look again" : "Look for clutter") { cleanup.scan(uploader) }
-                            .disabled(uploader.media.isEmpty || uploader.running)
-                        if uploader.running { Text("Available once sending is done.").font(.caption).foregroundStyle(.secondary) }
+                            .disabled(uploader.media.isEmpty)
                     }
                     if let status = cleanup.status ?? notes.status { Text(status).foregroundStyle(.secondary) }
                     if cleanup.inBackground { Text("Carries on if you leave the app. Progress shows on the Lock Screen.").font(.caption).foregroundStyle(.secondary) }
