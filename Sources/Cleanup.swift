@@ -39,6 +39,22 @@ final class Cleanup: ObservableObject {
     private(set) var sizes: [String: Int64] = [:]
     /// Why each similar set's keeper was picked ("sharpest", "eyes open"…), keyed by the keeper.
     @Published private(set) var bestReasons: [String: String] = [:]
+    /// Photos in similar sets you chose to keep together: those sets stay out of Similar photos
+    /// until a new look-alike joins them.
+    @Published private(set) var keptSimilar: Set<String> = []
+    private nonisolated static var keptURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("kept-similar.json")
+    }
+
+    func keepTogether(_ group: [String]) { keptSimilar.formUnion(group); saveKept() }
+    func reviewAgain(_ group: [String]) { keptSimilar.subtract(group); saveKept() }
+    private func saveKept() {
+        refreshSummary(Uploader.shared)
+        let snapshot = keptSimilar
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: Self.keptURL, options: .atomic) }
+        }
+    }
     private var task: Task<Void, Never>?
     private var continued: AnyObject? // BGContinuedProcessingTask, untyped because stored properties can't be availability-gated
     private var grace = UIBackgroundTaskIdentifier.invalid
@@ -85,6 +101,9 @@ final class Cleanup: ObservableObject {
                  (try? JSONDecoder().decode([String: Double].self, from: Data(contentsOf: Self.sharpnessURL))) ?? [:])
             }.value
             sharpness = scores
+            keptSimilar = await Task.detached(priority: .utility) {
+                (try? JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: Self.keptURL))) ?? []
+            }.value
             guard let saved else { return }
             (similar, screenshots, shortVideos, burstExtras, blurry, sharperFrames, sizes) =
                 (saved.similar, saved.screenshots, saved.shortVideos, saved.burstExtras, saved.blurry, saved.sharperFrames, saved.sizes)
@@ -114,6 +133,8 @@ final class Cleanup: ObservableObject {
     /// redraw froze the app until iOS closed it.
     struct Summary: Sendable {
         var similar: [[String]] = []
+        /// Similar sets you chose to keep, shown on their own so they can be looked at again.
+        var similarKept: [[String]] = []
         var screenshots: [String] = []
         var blurry: [String] = []
         var shortVideos: [String] = []
@@ -134,13 +155,20 @@ final class Cleanup: ObservableObject {
         // Only copies here (cheap); building sets of ~100,000 ids happens off the main thread.
         let (photos, videos, pending) = (uploader.deletablePhotos, uploader.deletableVideos, uploader.pendingIds)
         let (similar, screenshots, blurry, shortVideos, bursts, sizes) = (similar, screenshots, blurry, shortVideos, burstExtras, sizes)
+        let keptSimilar = keptSimilar
         Task {
             let result = await Task.detached(priority: .userInitiated) { () -> Summary in
                 let backedUp = Set(photos).union(videos)
+                let isKept = { (group: [String]) in group.allSatisfy(keptSimilar.contains) }
+                let (keptSets, similar) = (similar.filter(isKept), similar.filter { !isKept($0) })
                 let candidates = Set(similar.flatMap { $0.dropFirst() } + screenshots + shortVideos + bursts + blurry)
                 let aside = candidates.subtracting(backedUp)
                 var summary = Summary(
                     similar: similar.compactMap { group in
+                        let kept = [group[0]] + group.dropFirst().filter(backedUp.contains)
+                        return kept.count > 1 ? kept : nil
+                    },
+                    similarKept: keptSets.compactMap { group in
                         let kept = [group[0]] + group.dropFirst().filter(backedUp.contains)
                         return kept.count > 1 ? kept : nil
                     },
@@ -766,7 +794,9 @@ struct CleanupTab: View {
                         }
                     }
                     Section("Suggestions") {
-                        link("Similar photos", "Best of each set is labelled", groups: summary.similar, grouped: true, bytes: summary.bytes["similar"])
+                        link("Similar photos", summary.similarKept.isEmpty ? "Best of each set is labelled" : "\(summary.similarKept.count) kept sets at the end",
+                             groups: summary.similar + summary.similarKept, grouped: true, bytes: summary.bytes["similar"], mode: .review,
+                             counted: summary.similar)
                         link("Screenshots already read", "Anything worth keeping is in Notes", groups: [summary.screenshots], grouped: false, bytes: summary.bytes["screenshots"])
                         link("Blurry photos", "No sharper Live Photo frame", groups: [summary.blurry], grouped: false, bytes: summary.bytes["blurry"])
                         if !cleanup.sharperFrames.isEmpty {
@@ -789,11 +819,13 @@ struct CleanupTab: View {
         }
     }
 
-    private func link(_ title: String, _ detail: String?, groups: [[String]], grouped: Bool, bytes: Int64?) -> some View {
-        let count = grouped ? groups.reduce(0) { $0 + max($1.count - 1, 0) } : groups.reduce(0) { $0 + $1.count }
+    private func link(_ title: String, _ detail: String?, groups: [[String]], grouped: Bool, bytes: Int64?, mode: PickView.SimilarMode? = nil,
+                      counted: [[String]]? = nil) -> some View {
+        let counting = counted ?? groups
+        let count = grouped ? counting.reduce(0) { $0 + max($1.count - 1, 0) } : counting.reduce(0) { $0 + $1.count }
         let bytes = bytes ?? 0
         return NavigationLink {
-            PickView(uploader: uploader, title: title, groups: groups, grouped: grouped)
+            PickView(uploader: uploader, title: title, groups: groups, grouped: grouped, mode: mode)
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -801,7 +833,7 @@ struct CleanupTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .disabled(count == 0)
+        .disabled(groups.isEmpty || groups.allSatisfy(\.isEmpty))
     }
 }
 
@@ -811,6 +843,33 @@ struct PickView: View {
     let groups: [[String]]
     /// Grouped: the first of each group is the suggested keeper.
     let grouped: Bool
+    enum SimilarMode { case review }
+    /// Similar sets: Keep all moves a set to the end of the list, where it can still be reviewed.
+    var mode: SimilarMode? = nil
+    @ObservedObject private var cleanup = Cleanup.shared
+    /// When each set was taken, by its first photo.
+    @State private var dates: [String: Date] = [:]
+
+    private func isKept(_ group: [String]) -> Bool { mode == .review && group.allSatisfy(cleanup.keptSimilar.contains) }
+    enum Order: String, CaseIterable { case newest = "Newest first", oldest = "Oldest first", biggest = "Most space" }
+    @AppStorage("similarOrder") private var order: Order = .newest
+
+    private func sorted(_ sets: [[String]]) -> [[String]] {
+        switch order {
+        case .newest: return sets.sorted { (dates[$0[0]] ?? .distantPast) > (dates[$1[0]] ?? .distantPast) }
+        case .oldest: return sets.sorted { (dates[$0[0]] ?? .distantFuture) < (dates[$1[0]] ?? .distantFuture) }
+        case .biggest:
+            let sizes = cleanup.sizes
+            let freed = { (set: [String]) in set.dropFirst().compactMap { sizes[$0] }.reduce(0, +) }
+            return sets.sorted { freed($0) > freed($1) }
+        }
+    }
+
+    /// Kept sets last, so the ones still to decide on come first; each part in the chosen order.
+    private var shown: [[String]] {
+        guard mode == .review else { return groups }
+        return sorted(groups.filter { !isKept($0) }) + sorted(groups.filter(isKept))
+    }
     /// Nothing is marked until you mark it.
     @State private var chosen: Set<String> = []
     @State private var viewing: Viewing?
@@ -840,28 +899,47 @@ struct PickView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
-                ForEach(groups.indices, id: \.self) { index in
-                    if grouped, groups[index].count > 1 {
-                        let group = groups[index]
+                let list = shown
+                ForEach(list.indices, id: \.self) { index in
+                    let group = list[index]
+                    if grouped, group.count > 1 {
                         let copies = group.dropFirst().filter(duplicates.contains).count
+                        let kept = isKept(group)
+                        if mode == .review, kept, index == 0 || !isKept(list[index - 1]) {
+                            Text("Kept sets").font(.headline).padding(.horizontal).padding(.top, 8)
+                        }
                         HStack {
-                            Text("\(group.count) photos" + (copies > 0 ? " · \(copies) exact \(copies == 1 ? "copy" : "copies")" : ""))
-                                .font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Button(isKeptBest(group) ? "Undo" : "Keep best") {
-                                if isKeptBest(group) { chosen.subtract(group) } else { keepBest(group) }
+                            VStack(alignment: .leading, spacing: 1) {
+                                if let date = dates[group[0]] {
+                                    Text(date.formatted(date: .abbreviated, time: .shortened)).font(.caption.bold())
+                                }
+                                Text("\(group.count) photos" + (copies > 0 ? " · \(copies) exact \(copies == 1 ? "copy" : "copies")" : "") + (kept ? " · kept" : ""))
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
-                            .font(.caption.bold())
+                            Spacer()
+                            HStack(spacing: 0) {
+                                if mode == .review {
+                                    Button(kept ? "Review again" : "Keep all") {
+                                        if kept { cleanup.reviewAgain(group) } else { chosen.subtract(group); cleanup.keepTogether(group) }
+                                    }
+                                    .font(.caption.bold())
+                                    .padding(.trailing, 8)
+                                }
+                                Button(isKeptBest(group) ? "Undo" : "Keep best") {
+                                    if isKeptBest(group) { chosen.subtract(group) } else { keepBest(group) }
+                                }
+                                .font(.caption.bold())
+                            }
                         }
                         .padding(.horizontal)
                     }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 2)], spacing: 2) {
-                        ForEach(groups[index], id: \.self) { id in
+                        ForEach(group, id: \.self) { id in
                             Thumbnail(id: id, side: 300)
                                 .opacity(chosen.contains(id) ? 0.5 : 1)
                                 .overlay(alignment: .topTrailing) { MarkButton(id: id, chosen: $chosen) }
                                 .overlay(alignment: .bottomLeading) {
-                                    if grouped && id == groups[index].first {
+                                    if grouped && id == group.first {
                                         Text(Cleanup.shared.bestReasons[id].map { "Best: \($0)" } ?? "Best").font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 2)
                                             .background(.ultraThinMaterial, in: Capsule()).padding(4)
                                     }
@@ -885,7 +963,12 @@ struct PickView: View {
             if grouped {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Menu("Select") {
-                        Button("Keep best in every group") { groups.forEach(keepBest) }
+                        if mode == .review {
+                            Picker("Order", selection: $order) {
+                                ForEach(Order.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                            }
+                        }
+                        Button("Keep best in every group") { groups.filter { !isKept($0) }.forEach(keepBest) }
                         Button("Exact copies only (\(duplicates.count))") { chosen.formUnion(duplicates) }
                             .disabled(duplicates.isEmpty)
                         Button("Clear", role: .destructive) { chosen = [] }
@@ -897,13 +980,27 @@ struct PickView: View {
                     .disabled(chosen.isEmpty)
             }
         }
+        .task(id: chosen) {
+            // Check the marked photos with the laptop while you look, so Delete is quick.
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !chosen.isEmpty else { return }
+            await uploader.precheck(ids: chosen)
+        }
         .task(id: groups.count) {
             guard grouped else { return }
+            let firsts = groups.compactMap(\.first)
+            dates = await Task.detached(priority: .userInitiated) { () -> [String: Date] in
+                var found: [String: Date] = [:]
+                PHAsset.fetchAssets(withLocalIdentifiers: firsts, options: nil).enumerateObjects { asset, _, _ in
+                    found[asset.localIdentifier] = asset.creationDate
+                }
+                return found
+            }.value
             let (groups, sizes) = (groups, Cleanup.shared.sizes)
             duplicates = await Task.detached(priority: .userInitiated) { Self.findDuplicates(groups, sizes: sizes) }.value
         }
         .fullScreenCover(item: $viewing) { start in
-            MediaViewer(ids: MediaViewer.around(start.id, in: groups.flatMap { $0 }), current: start.id, chosen: $chosen)
+            MediaViewer(ids: MediaViewer.around(start.id, in: shown.flatMap { $0 }), current: start.id, chosen: $chosen)
         }
         .confirmationDialog("Delete \(chosen.count) items from this phone?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Delete \(chosen.count)", role: .destructive) {
