@@ -774,7 +774,7 @@ struct CleanupTab: View {
                 } header: {
                     Text("Older backups")
                 } footer: {
-                    Text("These were already on the desktop before PhotoDrop, matched only by name and size. Checking compares checksums without sending anything again; matches can then be deleted. Keep PhotoDrop open while it runs.")
+                    Text("These were already on the desktop before PhotoDrop, matched only by name and size. Checking compares checksums without sending anything again; matches can then be deleted. It keeps going after you leave the app, and carries on where it stopped.")
                 }
                 if cleanup.scanned {
                     let summary = cleanup.summary

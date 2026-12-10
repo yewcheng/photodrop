@@ -346,7 +346,7 @@ final class Uploader: ObservableObject {
         var request = URLRequest(url: base.appendingPathComponent("still-there"))
         request.httpMethod = "POST"
         request.httpBody = try JSONEncoder().encode(keys)
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await Self.retrying("still-there") { try await self.session.data(for: request) }
         try Self.check(response)
         let present = Set(try JSONDecoder().decode([String].self, from: data))
         let now = Date()
@@ -405,11 +405,26 @@ final class Uploader: ObservableObject {
     /// Every fully checksum-confirmed item counts as on the desktop, so the rest of that count is unconfirmed.
     var unconfirmedCount: Int { max(0, (counts[.desktop] ?? 0) - deletablePhotos.count - deletableVideos.count) }
 
+    /// Keys already checked that didn't confirm (different from the desktop, or only in iCloud), so a new
+    /// run carries on with the rest instead of starting again at the same photos.
+    private static var checkedURL: URL { cacheURL.deletingLastPathComponent().appendingPathComponent("confirm-checked.json") }
+    private lazy var checkedKeys: Set<String> = (try? JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: Self.checkedURL))) ?? []
+    private func saveChecked() {
+        let snapshot = checkedKeys
+        Task.detached(priority: .utility) { if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: Self.checkedURL, options: .atomic) } }
+    }
+
     func confirmArchive() {
         guard !confirming, !running, let base = baseURL else { return }
         confirming = true
-        let items = unconfirmed
+        let checked = checkedKeys
+        // Photos already checked without a match are left out, so each run picks up where the last stopped.
+        let items = unconfirmed.filter { item in item.keys.contains { $0.map { !checked.contains($0) } ?? false } }
+        let earlier = unconfirmed.count - items.count
         confirmTask = Task {
+            // Keeps going after the app is left, like the other long jobs.
+            let job = BackgroundJob(title: "Checking older backups") { Uploader.shared.stopConfirming() }
+            defer { job.finish() }
             var (confirmed, different, skipped) = (0, 0, 0)
             var batch: [[String: String]] = []
             var batchBytes: Int64 = 0
@@ -419,7 +434,8 @@ final class Uploader: ObservableObject {
                 for chunkStart in stride(from: 0, to: items.count, by: 4) {
                     try Task.checkCancellation()
                     if chunkStart % 100 == 0 { Diag.note("confirm: item \(chunkStart), \(confirmed) confirmed") }
-                    confirmStatus = "Checking \(chunkStart + 1) of \(items.count) · \(confirmed) confirmed"
+                    confirmStatus = "Checking \(chunkStart + 1) of \(items.count) · \(confirmed) confirmed" + (earlier > 0 ? " · \(earlier) checked before" : "")
+                    job.update(chunkStart, of: items.count, "\(chunkStart + 1) of \(items.count) · \(confirmed) confirmed")
                     var jobs: [(key: String, resource: PHAssetResource)] = []
                     for item in items[chunkStart..<min(chunkStart + 4, items.count)] {
                         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil).firstObject else { continue }
@@ -428,7 +444,7 @@ final class Uploader: ObservableObject {
                             guard let key = Self.key(Self.remoteName(resource, in: resources), Self.size(of: resource)),
                                   desktopKeys.contains(key), !verifiedKeys.contains(key) else { continue }
                             // Items only in iCloud are skipped rather than downloaded: they take no room on the phone anyway.
-                            guard Self.isOnPhone(resource) else { skipped += 1; continue }
+                            guard Self.isOnPhone(resource) else { skipped += 1; checkedKeys.insert(key); continue }
                             jobs.append((key, resource))
                         }
                     }
@@ -449,16 +465,21 @@ final class Uploader: ObservableObject {
                     if batch.count >= 50 || batchBytes > 1_000_000_000 {
                         let reply = try await postConfirm(batch, base: base)
                         (confirmed, different) = (confirmed + reply.confirmed.count, different + reply.different.count)
+                        checkedKeys.formUnion(reply.different)
+                        saveChecked()
                         (batch, batchBytes) = ([], 0)
                     }
                 }
                 if !batch.isEmpty {
                     let reply = try await postConfirm(batch, base: base)
                     (confirmed, different) = (confirmed + reply.confirmed.count, different + reply.different.count)
+                    checkedKeys.formUnion(reply.different)
                 }
+                saveChecked()
                 confirmStatus = "Done: \(confirmed) confirmed"
             } catch is CancellationError {
-                confirmStatus = "Stopped: \(confirmed) confirmed. Tap again to carry on."
+                saveChecked()
+                confirmStatus = "Stopped: \(confirmed) confirmed. Tap again to carry on where it stopped."
             } catch {
                 confirmStatus = "Stopped: \(error.localizedDescription). \(confirmed) confirmed so far."
             }
@@ -474,12 +495,37 @@ final class Uploader: ObservableObject {
 
     private struct ConfirmReply: Decodable { let confirmed: [String]; let different: [String] }
 
+    /// iOS drops open connections for a moment when the app is left (and when Wi-Fi or a VPN switches),
+    /// which showed as "connection lost". Those blips are tried again a few times before giving up.
+    /// Long jobs (sending, the older-backups check) pass `forever`: they wait for the laptop to come back,
+    /// trying every 15 seconds, until it does or you tap Stop; nothing fails on its own.
+    static func retrying<T>(_ what: String, forever: Bool = false, waiting: ((String) -> Void)? = nil,
+                            _ work: () async throws -> T) async throws -> T {
+        let blips: Set<URLError.Code> = [.networkConnectionLost, .timedOut, .cannotConnectToHost, .notConnectedToInternet,
+                                         .cannotFindHost, .dnsLookupFailed, .secureConnectionFailed, .resourceUnavailable,
+                                         .internationalRoamingOff, .dataNotAllowed, .callIsActive]
+        var attempt = 0
+        while true {
+            do {
+                return try await work()
+            } catch let error as URLError where blips.contains(error.code) && (forever || attempt < 4) {
+                attempt += 1
+                if attempt == 1 || attempt % 20 == 0 { Diag.note("\(what): \(error.code.rawValue), trying again (\(attempt))") }
+                if attempt > 2 { waiting?("Can't reach the laptop right now. Trying again every 15 seconds…") }
+                try await Task.sleep(nanoseconds: UInt64(min(attempt * 3, 15)) * 1_000_000_000) // 3, 6, 9, 12, then every 15 seconds
+            }
+        }
+    }
+
     private func postConfirm(_ batch: [[String: String]], base: URL) async throws -> ConfirmReply {
         var request = URLRequest(url: base.appendingPathComponent("confirm-archive"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(batch)
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await Self.retrying("confirm", forever: true,
+                                                               waiting: { [weak self] in self?.confirmStatus = $0 }) {
+            try await self.session.data(for: request)
+        }
         try Self.check(response)
         let reply = try JSONDecoder().decode(ConfirmReply.self, from: data)
         verifiedKeys.formUnion(reply.confirmed)
@@ -589,7 +635,7 @@ final class Uploader: ObservableObject {
     func refresh() async {
         guard let base = baseURL else { return }
         do {
-            let (data, response) = try await session.data(from: base.appendingPathComponent("manifest"))
+            let (data, response) = try await Self.retrying("manifest") { try await self.session.data(from: base.appendingPathComponent("manifest")) }
             try Self.check(response)
             let latest = try JSONDecoder().decode(Manifest.self, from: data)
             manifest = latest
@@ -641,7 +687,7 @@ final class Uploader: ObservableObject {
     /// key and trusts the laptop's certificate, which a plain image loader doesn't, so the laptop refused it.
     func downloadMedia(key: String, name: String) async throws -> URL {
         guard let url = mediaURL(key: key) else { throw URLError(.badURL) }
-        let (temp, response) = try await session.download(from: url)
+        let (temp, response) = try await Self.retrying("media") { try await self.session.download(from: url) }
         if (response as? HTTPURLResponse)?.statusCode == 404 { throw MediaMissing() }
         try Self.check(response)
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent("view-\(UUID().uuidString)-\(name)")
@@ -659,7 +705,7 @@ final class Uploader: ObservableObject {
 
     func loadHistory() async {
         guard let base = baseURL else { return }
-        if let (data, response) = try? await session.data(from: base.appendingPathComponent("history")),
+        if let (data, response) = try? await Self.retrying("history", { try await self.session.data(from: base.appendingPathComponent("history")) }),
            (try? Self.check(response)) != nil,
            let rows = try? JSONDecoder().decode([HistoryRow].self, from: data) {
             history = rows
@@ -902,13 +948,21 @@ final class Uploader: ObservableObject {
         var queued: [(item: Media, resource: PHAssetResource, name: String)] = []
         func nextJob() -> (item: Media, resource: PHAssetResource, name: String)? {
             while queued.isEmpty, let item = items.next() {
-                guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil).firstObject else { continue }
+                // The total was counted from the saved library list; the photo may have changed since
+                // (deleted, edited, or a file already sent). Keep "X of Y" honest so it ends at Y of Y.
+                let expected = item.keys.filter { !isKnown($0) }.count
+                guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil).firstObject else {
+                    batchDone += expected
+                    continue
+                }
                 let resources = PHAssetResource.assetResources(for: asset).filter { Self.wanted.contains($0.type) }
                 failed[item.id] = nil
+                var found = 0
                 for resource in resources {
                     let name = Self.remoteName(resource, in: resources)
-                    if !isKnown(Self.key(name, Self.size(of: resource))) { queued.append((item, resource, name)) }
+                    if !isKnown(Self.key(name, Self.size(of: resource))) { queued.append((item, resource, name)); found += 1 }
                 }
+                if found < expected { batchDone += expected - found } else if found > expected { batchTotal += found - expected }
             }
             return queued.isEmpty ? nil : queued.removeFirst()
         }
@@ -930,12 +984,17 @@ final class Uploader: ObservableObject {
 
     private func sendOne(_ resource: PHAssetResource, name: String, item: Media, base: URL) async throws {
         try Task.checkCancellation()
-        if UserDefaults.standard.bool(forKey: "wifiOnly"), !onWiFi {
-            throw StopRun(message: "Wi-Fi isn't connected, so sending stopped to save your mobile data. You can change this in Settings.")
+        // Wi-Fi only: wait for Wi-Fi to come back rather than stopping the send.
+        while UserDefaults.standard.bool(forKey: "wifiOnly"), !onWiFi {
+            status = "Waiting for Wi-Fi to carry on (Wi-Fi only is on in Settings)…"
+            try await Task.sleep(nanoseconds: 5_000_000_000)
         }
         status = "Preparing \(resource.originalFilename)"
         do {
-            try await upload(resource, name: name, item: item, base: base)
+            try await Self.retrying("send \(resource.originalFilename)", forever: true,
+                                    waiting: { [weak self] in self?.status = $0 }) {
+                try await self.upload(resource, name: name, item: item, base: base)
+            }
         } catch let error as StopRun {
             throw error
         } catch is CancellationError {
