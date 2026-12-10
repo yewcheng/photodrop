@@ -771,6 +771,16 @@ struct CleanupTab: View {
                             .disabled(uploader.unconfirmedCount == 0 || uploader.running)
                     }
                     if let status = uploader.confirmStatus { Text(status).foregroundStyle(.secondary) }
+                    if !uploader.missingParts.isEmpty, !uploader.confirming {
+                        Button("Send missing files of \(uploader.missingParts.count) items") {
+                            uploader.sendMissingParts(ids: Set(uploader.missingParts))
+                        }
+                        .disabled(uploader.running)
+                    }
+                    if !uploader.confirming, uploader.confirmStatus?.contains("before") == true {
+                        Button("Check all again") { uploader.checkAllAgain() }
+                            .disabled(uploader.running)
+                    }
                 } header: {
                     Text("Older backups")
                 } footer: {
