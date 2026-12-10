@@ -142,7 +142,9 @@ private struct BackupTab: View {
                 InfoRow(title: "Phone", value: "\(fileSize(free)) free")
             }
             if let manifest = uploader.manifest {
-                InfoRow(title: "Laptop", value: "\(fileSize(manifest.laptop_free_bytes)) free")
+                InfoRow(title: "Laptop", value: "Connected · \(fileSize(manifest.laptop_free_bytes)) free",
+                        info: uploader.lastContact.map { "Last heard from \($0.formatted(.relative(presentation: .named))). The app checks every few seconds while it's open." },
+                        isWarning: false)
                 InfoRow(title: "Desktop", value: manifest.desktop_online ? "Reachable" : "Offline", info: desktopInfo(manifest))
                 if manifest.desktop_online, uploader.moveTotal > 0 {
                     let done = uploader.moveTotal - manifest.holding.count
@@ -154,8 +156,18 @@ private struct BackupTab: View {
                 }
             } else if serverURL.isEmpty {
                 InfoRow(title: "Laptop", value: "Not set up", info: "Add the laptop address in Settings.")
+            } else if uploader.connecting {
+                HStack {
+                    Text("Laptop")
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                    Text("Connecting…").foregroundStyle(.secondary)
+                }
+                .font(.subheadline)
             } else {
-                InfoRow(title: "Laptop", value: "Not connected", info: uploader.lastError ?? "Check that the laptop is on and connected to Tailscale.")
+                let seen = uploader.lastContact.map { " · last seen \($0.formatted(.relative(presentation: .named)))" } ?? ""
+                InfoRow(title: "Laptop", value: "Not connected" + seen,
+                        info: (uploader.lastError ?? "Check that the laptop is on and connected to Tailscale.") + " PhotoDrop keeps trying every few seconds while it's open.")
             }
         }
     }
