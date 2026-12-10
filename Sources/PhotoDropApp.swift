@@ -699,6 +699,13 @@ private struct MonthView: View {
 }
 
 struct Thumbnail: View {
+    /// Photos already looked up, so scrolling back and forth doesn't ask the library again for each one.
+    private static let assets: NSCache<NSString, PHAsset> = {
+        let cache = NSCache<NSString, PHAsset>()
+        cache.countLimit = 2_000
+        return cache
+    }()
+
     let id: String
     let side: CGFloat
     @State private var image: UIImage?
@@ -717,8 +724,11 @@ struct Thumbnail: View {
                 // The lookup runs off the main thread, the preview comes from the phone (not iCloud), and the
                 // request is cancelled when scrolled away: thousands of these on the main thread made long lists lag.
                 let id = id
-                let found = await Task.detached(priority: .userInitiated) {
-                    PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+                let found = await Task.detached(priority: .userInitiated) { () -> PHAsset? in
+                    if let cached = Thumbnail.assets.object(forKey: id as NSString) { return cached }
+                    let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+                    if let asset { Thumbnail.assets.setObject(asset, forKey: id as NSString) }
+                    return asset
                 }.value
                 guard let asset = found, !Task.isCancelled else { return }
                 let options = PHImageRequestOptions()
