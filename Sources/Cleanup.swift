@@ -952,7 +952,7 @@ struct PickView: View {
         if grouped && id == group.first {
             let text: String = Cleanup.shared.bestReasons[id].map { "Best: \($0)" } ?? "Best"
             Text(text).font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 2)
-                .background(.ultraThinMaterial, in: Capsule()).padding(4)
+                .background(Color.black.opacity(0.55), in: Capsule()).foregroundStyle(.white).padding(4) // no live blur per set
         }
     }
 
@@ -975,8 +975,15 @@ struct PickView: View {
             }
             header(group, kept: index >= keptFrom)
         }
-        LazyVGrid(columns: Self.columns, spacing: 2) {
-            ForEach(group, id: \.self) { id in tile(id, in: group) }
+        // Plain rows of four: a lazy grid inside each list row was laid out again and again while scrolling.
+        let rows = stride(from: 0, to: group.count, by: 4).map { Array(group[$0..<min($0 + 4, group.count)]) }
+        VStack(spacing: 2) {
+            ForEach(rows, id: \.first) { row in
+                HStack(spacing: 2) {
+                    ForEach(row, id: \.self) { id in tile(id, in: group) }
+                    ForEach(row.count..<4, id: \.self) { _ in Color.clear.aspectRatio(1, contentMode: .fit) }
+                }
+            }
         }
         if grouped { Divider() }
     }
@@ -1089,10 +1096,11 @@ private struct MarkButton: View {
         Button {
             if chosen.remove(id) == nil { chosen.insert(id) }
         } label: {
+            // A dark backing instead of a shadow: a shadow on every tile is redrawn off-screen while scrolling.
             Image(systemName: marked ? "trash.circle.fill" : "circle")
                 .font(.title3)
                 .foregroundStyle(marked ? Color.red : Color.white)
-                .shadow(radius: 2)
+                .background(Circle().fill(Color.black.opacity(0.3)))
                 .padding(6)
         }
         .accessibilityLabel(marked ? "Marked for deletion" : "Mark for deletion")
