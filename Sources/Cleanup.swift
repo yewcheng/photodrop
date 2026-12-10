@@ -955,6 +955,9 @@ struct PickView: View {
             .accessibilityAddTraits(.isButton)
     }
 
+    /// Fixed columns: adaptive ones are measured again for every set as it scrolls into view.
+    private static let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 4)
+
     @ViewBuilder private func row(_ group: [String], index: Int, keptFrom: Int) -> some View {
         if grouped, group.count > 1 {
             if mode == .review, index == keptFrom {
@@ -962,7 +965,7 @@ struct PickView: View {
             }
             header(group, kept: index >= keptFrom)
         }
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 2)], spacing: 2) {
+        LazyVGrid(columns: Self.columns, spacing: 2) {
             ForEach(group, id: \.self) { id in tile(id, in: group) }
         }
         if grouped { Divider() }
@@ -971,10 +974,25 @@ struct PickView: View {
     private var scroller: some View {
         let list = shown
         let keptFrom: Int = mode == .review && !ordered.isEmpty ? keptStart : list.count
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                ForEach(list.indices, id: \.self) { index in
-                    row(list[index], index: index, keptFrom: keptFrom)
+        return Group {
+            if grouped {
+                // A list reuses rows as they scroll off; a stack kept every set it had shown in memory,
+                // so scrolling a few years down got slower and slower.
+                List {
+                    ForEach(list.indices, id: \.self) { index in
+                        VStack(alignment: .leading, spacing: 6) {
+                            row(list[index], index: index, keptFrom: keptFrom)
+                        }
+                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                        .listRowSeparator(.hidden)
+                    }
+                }
+                .listStyle(.plain)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: Self.columns, spacing: 2) {
+                        ForEach(list.first ?? [], id: \.self) { id in tile(id, in: list.first ?? []) }
+                    }
                 }
             }
         }
