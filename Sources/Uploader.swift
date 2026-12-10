@@ -632,13 +632,21 @@ final class Uploader: ObservableObject {
 
     // MARK: Laptop
 
+    /// True while asking the laptop how things stand, so the screen can say it's trying.
+    @Published private(set) var connecting = false
+    /// When the laptop last answered.
+    @Published private(set) var lastContact: Date?
+
     func refresh() async {
         guard let base = baseURL else { return }
+        connecting = true
+        defer { connecting = false }
         do {
             let (data, response) = try await Self.retrying("manifest") { try await self.session.data(from: base.appendingPathComponent("manifest")) }
             try Self.check(response)
             let latest = try JSONDecoder().decode(Manifest.self, from: data)
             manifest = latest
+            lastContact = Date()
             desktopKeys = Set(latest.verified).union(latest.archive)
             laptopKeys = Set(latest.holding)
             moveTotal = latest.holding.isEmpty ? 0 : max(moveTotal, latest.holding.count)
