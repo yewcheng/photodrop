@@ -407,7 +407,7 @@ final class Uploader: ObservableObject {
 
     /// Keys already checked that didn't confirm (different from the desktop, or only in iCloud), so a new
     /// run carries on with the rest instead of starting again at the same photos.
-    private static var checkedURL: URL { cacheURL.deletingLastPathComponent().appendingPathComponent("confirm-checked.json") }
+    private nonisolated static var checkedURL: URL { cacheURL.deletingLastPathComponent().appendingPathComponent("confirm-checked.json") }
     private lazy var checkedKeys: Set<String> = (try? JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: Self.checkedURL))) ?? []
     private func saveChecked() {
         let snapshot = checkedKeys
