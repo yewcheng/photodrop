@@ -846,11 +846,16 @@ struct PickView: View {
     enum SimilarMode { case review }
     /// Similar sets: Keep all moves a set to the end of the list, where it can still be reviewed.
     var mode: SimilarMode? = nil
-    @ObservedObject private var cleanup = Cleanup.shared
+    /// Not observed: the clutter check publishes progress every few seconds, and each redraw of thousands of sets
+    /// made scrolling lag. Only the kept list is followed, below.
+    private var cleanup: Cleanup { Cleanup.shared }
+    @State private var kept: Set<String> = []
+    /// The sets in display order, worked out only when the order, dates or kept sets change, not on every tap.
+    @State private var ordered: [[String]] = []
     /// When each set was taken, by its first photo.
     @State private var dates: [String: Date] = [:]
 
-    private func isKept(_ group: [String]) -> Bool { mode == .review && group.allSatisfy(cleanup.keptSimilar.contains) }
+    private func isKept(_ group: [String]) -> Bool { mode == .review && group.allSatisfy(kept.contains) }
     enum Order: String, CaseIterable { case newest = "Newest first", oldest = "Oldest first", biggest = "Most space" }
     @AppStorage("similarOrder") private var order: Order = .newest
 
@@ -866,10 +871,11 @@ struct PickView: View {
     }
 
     /// Kept sets last, so the ones still to decide on come first; each part in the chosen order.
-    private var shown: [[String]] {
-        guard mode == .review else { return groups }
-        return sorted(groups.filter { !isKept($0) }) + sorted(groups.filter(isKept))
+    private func reorder() {
+        guard mode == .review else { ordered = groups; return }
+        ordered = sorted(groups.filter { !isKept($0) }) + sorted(groups.filter(isKept))
     }
+    private var shown: [[String]] { ordered.isEmpty ? groups : ordered }
     /// Nothing is marked until you mark it.
     @State private var chosen: Set<String> = []
     @State private var viewing: Viewing?
@@ -900,12 +906,13 @@ struct PickView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 let list = shown
+                let keptFrom = mode == .review ? (list.firstIndex(where: isKept) ?? list.count) : list.count
                 ForEach(list.indices, id: \.self) { index in
                     let group = list[index]
                     if grouped, group.count > 1 {
                         let copies = group.dropFirst().filter(duplicates.contains).count
-                        let kept = isKept(group)
-                        if mode == .review, kept, index == 0 || !isKept(list[index - 1]) {
+                        let kept = index >= keptFrom
+                        if mode == .review, index == keptFrom {
                             Text("Kept sets").font(.headline).padding(.horizontal).padding(.top, 8)
                         }
                         HStack {
@@ -986,6 +993,11 @@ struct PickView: View {
             guard !chosen.isEmpty else { return }
             await uploader.precheck(ids: chosen)
         }
+        .onAppear { kept = cleanup.keptSimilar; reorder() }
+        .onReceive(Cleanup.shared.$keptSimilar.dropFirst()) { kept = $0; reorder() }
+        .onChange(of: order) { _ in reorder() }
+        .onChange(of: dates.count) { _ in reorder() }
+        .onChange(of: groups.count) { _ in reorder() }
         .task(id: groups.count) {
             guard grouped else { return }
             let firsts = groups.compactMap(\.first)
