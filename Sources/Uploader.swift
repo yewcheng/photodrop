@@ -702,7 +702,10 @@ final class Uploader: ObservableObject {
         let (temp, response) = try await Self.retrying("media") { try await self.session.download(from: url) }
         if (response as? HTTPURLResponse)?.statusCode == 404 { throw MediaMissing() }
         try Self.check(response)
-        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("view-\(UUID().uuidString)-\(name)")
+        // Its own folder, so the file keeps its original name when shared.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("view-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let dest = folder.appendingPathComponent((name as NSString).lastPathComponent)
         try FileManager.default.moveItem(at: temp, to: dest)
         return dest
     }

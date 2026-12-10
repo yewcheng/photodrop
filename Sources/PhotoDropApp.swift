@@ -499,7 +499,14 @@ private struct TransferredMediaView: View {
                 failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }
-        .onDisappear { if let file { try? FileManager.default.removeItem(at: file) } }
+        .toolbar {
+            // The original file from the laptop, to AirDrop, save to Files, or send in a message.
+            if let file {
+                ShareLink(item: file) { Image(systemName: "square.and.arrow.up") }
+                    .accessibilityLabel("Share \(row.name)")
+            }
+        }
+        .onDisappear { if let file { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) } }
         .navigationTitle(row.name)
         .navigationBarTitleDisplayMode(.inline)
     }
