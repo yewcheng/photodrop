@@ -721,7 +721,12 @@ struct Thumbnail: View {
                 let requestID = PHImageManager.default().requestImage(
                     for: asset, targetSize: CGSize(width: side, height: side), contentMode: .aspectFill, options: options
                 ) { result, _ in
-                    if let result { image = result }
+                    guard let result else { return }
+                    // Decoded off the main thread: drawing a not-yet-decoded image while scrolling is what stutters.
+                    Task.detached(priority: .userInitiated) {
+                        let ready = result.preparingForDisplay() ?? result
+                        await MainActor.run { image = ready }
+                    }
                 }
                 await withTaskCancellationHandler {
                     try? await Task.sleep(nanoseconds: 120_000_000_000) // held while on screen

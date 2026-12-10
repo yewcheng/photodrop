@@ -47,6 +47,18 @@ enum Diag {
     /// Words that mean something went wrong; their lines are sent to the laptop straight away.
     private static let issueWords = ["ended", "failed", "refused", "paused", "EXCEPTION", "error", "Can't", "could not", "time ran out"]
 
+    /// Local date and time, so lines can be read and sorted without working out the time zone.
+    private static let stamp: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter
+    }()
+
+    /// Words that mark a line as a problem, for Settings > Diagnostics.
+    static let problemWords = ["ended", "failed", "fail ", "refused", "paused", "Paused", "EXCEPTION", "error", "Can't", "could not",
+                               "time ran out", "Stopped", "trying again", "Lost"]
+
     static func note(_ text: String) {
         defer {
             if issueWords.contains(where: text.contains) {
@@ -54,7 +66,7 @@ enum Diag {
                 Task { await ProblemLog.send() }
             }
         }
-        let line = Data("\(Date().formatted(.iso8601.time(includingFractionalSeconds: true))) \(text)\n".utf8)
+        let line = Data("\(stamp.string(from: Date())) \(text)\n".utf8)
         lock.lock(); defer { lock.unlock() }
         if let handle = try? FileHandle(forWritingTo: url) {
             _ = try? handle.seekToEnd()
@@ -149,35 +161,68 @@ enum ProblemLog {
 /// Settings > Diagnostics: the app's own notes, readable and shareable from the phone.
 struct DiagnosticsView: View {
     @State private var text = ""
-    @State private var backgroundOnly = true
+    @State private var show: Show = .problems
+    @State private var copied: Int?
 
-    /// Lines about launches and background runs: sending, Look for clutter and notes.
+    enum Show: String, CaseIterable { case problems = "Problems", background = "Background runs", everything = "Everything" }
+
+    /// Lines about launches and background runs: sending, clutter, notes, sorting, the older-backups check.
     private static let markers = [
-        "launch", "clutter:", "notes:", "start ", "register", "submit", "continued", "grace", "cancelled", "run error",
-        "EXCEPTION", "background",
+        "launch", "clutter:", "notes:", "topics:", "confirm:", "delete:", "job", "start ", "register", "submit", "continued",
+        "grace", "cancelled", "run error", "EXCEPTION", "background", "Checking older backups", "Sorting screenshots",
+        "Reading screenshots",
     ]
+
+    private func keep(_ line: Substring) -> Bool {
+        switch show {
+        case .everything: return true
+        case .background: return Self.markers.contains { line.contains($0) }
+        case .problems: return line.contains("launch") || Diag.problemWords.contains { line.contains($0) }
+        }
+    }
 
     var body: some View {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
-        let shown = (backgroundOnly ? lines.filter { line in Self.markers.contains { line.contains($0) } } : lines).suffix(400)
+        // Newest first.
+        let shown = Array(lines.filter(keep).suffix(400).reversed())
         List {
             Section {
-                Toggle("Background runs only", isOn: $backgroundOnly)
+                Picker("Show", selection: $show) {
+                    ForEach(Show.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
                 ShareLink(item: shown.joined(separator: "\n")) { Label("Share these lines", systemImage: "square.and.arrow.up") }
             } footer: {
-                Text("Newest at the bottom. Times are in UTC. Each run starts with a launch line. Screenshot or share this to report a problem.")
+                Text("Newest at the top, in your local date and time (older lines may show the time only). Each run starts with a launch line. Tap a line to copy it.")
             }
             ProblemLogSettings()
             Section {
-                ForEach(Array(shown.enumerated()), id: \.offset) { _, line in
-                    Text(line).font(.caption.monospaced()).textSelection(.enabled)
-                        .foregroundStyle(line.contains("launch") ? Color.accentColor : Color.primary)
+                if shown.isEmpty { Text(show == .problems ? "No problems logged." : "Nothing logged yet.").foregroundStyle(.secondary) }
+                ForEach(Array(shown.enumerated()), id: \.offset) { index, line in
+                    Button {
+                        UIPasteboard.general.string = String(line)
+                        copied = index
+                        Task { try? await Task.sleep(nanoseconds: 1_500_000_000); if copied == index { copied = nil } }
+                    } label: {
+                        HStack(alignment: .top) {
+                            Text(line).font(.caption.monospaced())
+                                .foregroundStyle(line.contains("launch") ? Color.accentColor
+                                                 : Diag.problemWords.contains(where: line.contains) ? Color.red : Color.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if copied == index {
+                                Label("Copied", systemImage: "checkmark").font(.caption2).foregroundStyle(.green).labelStyle(.titleAndIcon)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
         .navigationTitle("Diagnostics")
         .task { text = await Task.detached(priority: .userInitiated) { Diag.recent() }.value }
         .refreshable { text = await Task.detached(priority: .userInitiated) { Diag.recent() }.value }
+    }
+}
     }
 }
 
