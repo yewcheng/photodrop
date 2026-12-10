@@ -852,6 +852,8 @@ struct PickView: View {
     @State private var kept: Set<String> = []
     /// The sets in display order, worked out only when the order, dates or kept sets change, not on every tap.
     @State private var ordered: [[String]] = []
+    /// Where the kept sets start in `ordered`, worked out with it.
+    @State private var keptStart = Int.max
     /// When each set was taken, by its first photo.
     @State private var dates: [String: Date] = [:]
 
@@ -872,8 +874,10 @@ struct PickView: View {
 
     /// Kept sets last, so the ones still to decide on come first; each part in the chosen order.
     private func reorder() {
-        guard mode == .review else { ordered = groups; return }
-        ordered = sorted(groups.filter { !isKept($0) }) + sorted(groups.filter(isKept))
+        guard mode == .review else { ordered = groups; keptStart = groups.count; return }
+        let open = sorted(groups.filter { !isKept($0) })
+        ordered = open + sorted(groups.filter(isKept))
+        keptStart = open.count
     }
     private var shown: [[String]] { ordered.isEmpty ? groups : ordered }
     /// Nothing is marked until you mark it.
@@ -966,7 +970,7 @@ struct PickView: View {
 
     private var scroller: some View {
         let list = shown
-        let keptFrom: Int = mode == .review ? (list.firstIndex(where: isKept) ?? list.count) : list.count
+        let keptFrom: Int = mode == .review && !ordered.isEmpty ? keptStart : list.count
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 ForEach(list.indices, id: \.self) { index in
@@ -1008,7 +1012,7 @@ struct PickView: View {
         scroller
         .task(id: chosen) {
             // Check the marked photos with the laptop while you look, so Delete is quick.
-            try? await Task.sleep(nanoseconds: 600_000_000)
+            try? await Task.sleep(nanoseconds: 1_500_000_000) // once you've paused, not between taps
             guard !chosen.isEmpty else { return }
             await uploader.precheck(ids: chosen)
         }
