@@ -413,6 +413,19 @@ final class Uploader: ObservableObject {
     /// run carries on with the rest instead of starting again at the same photos.
     private nonisolated static var checkedURL: URL { cacheURL.deletingLastPathComponent().appendingPathComponent("confirm-checked.json") }
     private lazy var checkedKeys: Set<String> = (try? JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: Self.checkedURL))) ?? []
+    /// Of the checked keys, those found only in iCloud (the rest differed from the desktop copy).
+    private lazy var icloudKeys: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "confirmICloud") ?? [])
+    /// Items whose files on the phone aren't on the desktop at all, found by the last check.
+    @Published private(set) var missingParts: [String] = []
+
+    /// Forget earlier results so every unconfirmed photo is checked again.
+    func checkAllAgain() {
+        checkedKeys = []
+        icloudKeys = []
+        UserDefaults.standard.removeObject(forKey: "confirmICloud")
+        saveChecked()
+        confirmArchive()
+    }
     private func saveChecked() {
         let snapshot = checkedKeys
         Task.detached(priority: .utility) { if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: Self.checkedURL, options: .atomic) } }
@@ -425,11 +438,14 @@ final class Uploader: ObservableObject {
         // Photos already checked without a match are left out, so each run picks up where the last stopped.
         let items = unconfirmed.filter { item in item.keys.contains { $0.map { !checked.contains($0) } ?? false } }
         let earlier = unconfirmed.count - items.count
+        let earlierKeys = Set(unconfirmed.flatMap { $0.keys.compactMap { $0 } }).intersection(checked)
+        let (earlierCloud, earlierDifferent) = (earlierKeys.intersection(icloudKeys).count, earlierKeys.subtracting(icloudKeys).count)
         confirmTask = Task {
             // Keeps going after the app is left, like the other long jobs.
             let job = BackgroundJob(title: "Checking older backups") { Uploader.shared.stopConfirming() }
             defer { job.finish() }
             var (confirmed, different, skipped) = (0, 0, 0)
+            var notOnDesktop: Set<String> = []
             var batch: [[String: String]] = []
             var batchBytes: Int64 = 0
             do {
@@ -445,10 +461,12 @@ final class Uploader: ObservableObject {
                         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil).firstObject else { continue }
                         let resources = PHAssetResource.assetResources(for: asset).filter { Self.wanted.contains($0.type) }
                         for resource in resources {
-                            guard let key = Self.key(Self.remoteName(resource, in: resources), Self.size(of: resource)),
-                                  desktopKeys.contains(key), !verifiedKeys.contains(key) else { continue }
+                            guard let key = Self.key(Self.remoteName(resource, in: resources), Self.size(of: resource)) else { continue }
+                            // The phone's file isn't on the desktop under this name and size (edited since, or never sent).
+                            guard desktopKeys.contains(key) else { notOnDesktop.insert(item.id); continue }
+                            guard !verifiedKeys.contains(key) else { continue }
                             // Items only in iCloud are skipped rather than downloaded: they take no room on the phone anyway.
-                            guard Self.isOnPhone(resource) else { skipped += 1; checkedKeys.insert(key); continue }
+                            guard Self.isOnPhone(resource) else { skipped += 1; checkedKeys.insert(key); icloudKeys.insert(key); continue }
                             jobs.append((key, resource))
                         }
                     }
@@ -480,7 +498,7 @@ final class Uploader: ObservableObject {
                     checkedKeys.formUnion(reply.different)
                 }
                 saveChecked()
-                confirmStatus = "Done: \(confirmed) confirmed"
+                confirmStatus = items.isEmpty ? "Nothing new to check" : "Done: \(confirmed) confirmed"
             } catch is CancellationError {
                 saveChecked()
                 confirmStatus = "Stopped: \(confirmed) confirmed. Tap again to carry on where it stopped."
@@ -489,6 +507,11 @@ final class Uploader: ObservableObject {
             }
             if different > 0 { confirmStatus! += " · \(different) differ from the desktop copy and stay on the phone" }
             if skipped > 0 { confirmStatus! += " · \(skipped) only in iCloud, skipped" }
+            if !notOnDesktop.isEmpty { confirmStatus! += " · \(notOnDesktop.count) have files not on the desktop yet" }
+            if earlierDifferent > 0 { confirmStatus! += " · \(earlierDifferent) found different from the desktop copy before" }
+            if earlierCloud > 0 { confirmStatus! += " · \(earlierCloud) only in iCloud before" }
+            missingParts = notOnDesktop.sorted()
+            UserDefaults.standard.set(Array(icloudKeys), forKey: "confirmICloud")
             Diag.note("confirm: ended: \(confirmStatus ?? "")")
             confirming = false
             await refresh()
@@ -793,6 +816,16 @@ final class Uploader: ObservableObject {
         start(ids: ids, resume: true)
     }
 
+    /// Items whose files on the phone don't match what the list remembered; sent by looking at the phone's files.
+    private var freshIds: Set<String> = []
+
+    /// Sends whatever files of these items the desktop and laptop don't have, judged from the phone's current files
+    /// rather than the saved list: for photos that changed (edited, or a Live Photo part never sent).
+    func sendMissingParts(ids: Set<String>) {
+        freshIds = ids
+        start(ids: ids)
+    }
+
     func start(ids: Set<String>, resume: Bool = false) {
         guard !running, let base = baseURL else { return }
         // Clean-up jobs carry on alongside: they only read photos on the phone, and each keeps its progress moving.
@@ -871,6 +904,7 @@ final class Uploader: ObservableObject {
             updateCounts()
             selected.subtract(media.filter { state(of: $0) != .pending }.map(\.id))
             running = false
+            freshIds = []
             UIApplication.shared.isIdleTimerDisabled = false
             finishContinued(success: interruptedIds == nil)
             await refresh()
@@ -946,7 +980,7 @@ final class Uploader: ObservableObject {
         var total: Int64 = 0
         for item in media where ids.contains(item.id) {
             let missing = item.keys.indices.filter { !isKnown(item.keys[$0]) }
-            if missing.isEmpty { continue }
+            if missing.isEmpty, !freshIds.contains(item.id) { continue } // fresh ones are counted as their files are found
             if files >= limit { break }
             plan.append(item)
             files += missing.count

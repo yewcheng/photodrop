@@ -1,5 +1,7 @@
 name: Build PhotoDrop
 
+# Mac build minutes count ten times against the free allowance, so a version is built only when asked:
+# a merge to main whose message contains [build], or a manual run. Other merges start no build.
 on:
   push:
     branches: [main]
@@ -7,6 +9,7 @@ on:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build]')
     runs-on: macos-15 # has the iOS 26 SDK, for sends that carry on in the background
     timeout-minutes: 30
     permissions:
@@ -34,23 +37,7 @@ jobs:
           brew install xcodegen
           xcodegen generate
 
-      - name: Build and launch on simulator
-        run: |
-          set -euo pipefail
-          xcodebuild -project PhotoDrop.xcodeproj -scheme PhotoDrop -configuration Debug \
-            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath build-sim CODE_SIGNING_ALLOWED=NO build
-          UDID=$(xcrun simctl create ci-phone \
-            "com.apple.CoreSimulator.SimDeviceType.iPhone-15" \
-            "$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; print([r["identifier"] for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iOS" and r["isAvailable"]][-1])')")
-          xcrun simctl boot "$UDID"
-          xcrun simctl bootstatus "$UDID" -b
-          xcrun simctl install "$UDID" build-sim/Build/Products/Debug-iphonesimulator/PhotoDrop.app
-          xcrun simctl launch "$UDID" com.photodrop.backup
-          sleep 8
-          xcrun simctl spawn "$UDID" launchctl list | grep -q com.photodrop.backup \
-            || { echo "::error::app is not running after launch"; exit 1; }
-
+      # The app is built once, for the phone: a separate simulator build and launch doubled the minutes.
       - name: Build unsigned .ipa
         run: |
           set -euo pipefail
