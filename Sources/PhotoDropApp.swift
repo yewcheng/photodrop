@@ -707,14 +707,26 @@ struct Thumbnail: View {
             .clipped()
             .contentShape(Rectangle())
             .task(id: id) {
-                guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return }
+                // The lookup runs off the main thread, the preview comes from the phone (not iCloud), and the
+                // request is cancelled when scrolled away: thousands of these on the main thread made long lists lag.
+                let id = id
+                let found = await Task.detached(priority: .userInitiated) {
+                    PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+                }.value
+                guard let asset = found, !Task.isCancelled else { return }
                 let options = PHImageRequestOptions()
                 options.deliveryMode = .opportunistic
-                options.isNetworkAccessAllowed = true
-                PHImageManager.default().requestImage(
+                options.resizeMode = .fast
+                options.isNetworkAccessAllowed = false
+                let requestID = PHImageManager.default().requestImage(
                     for: asset, targetSize: CGSize(width: side, height: side), contentMode: .aspectFill, options: options
                 ) { result, _ in
                     if let result { image = result }
+                }
+                await withTaskCancellationHandler {
+                    try? await Task.sleep(nanoseconds: 120_000_000_000) // held while on screen
+                } onCancel: {
+                    PHImageManager.default().cancelImageRequest(requestID)
                 }
             }
     }
