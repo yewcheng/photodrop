@@ -223,8 +223,6 @@ struct DiagnosticsView: View {
         .refreshable { text = await Task.detached(priority: .userInitiated) { Diag.recent() }.value }
     }
 }
-    }
-}
 
 /// The switch for sending problem logs.
 struct ProblemLogSettings: View {
