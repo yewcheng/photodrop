@@ -902,60 +902,75 @@ struct PickView: View {
         return found
     }
 
-    var body: some View {
-        ScrollView {
+    // Split into small pieces: as one expression it was too much for the compiler to type-check.
+    @ViewBuilder private func header(_ group: [String], kept: Bool) -> some View {
+        let copies = group.dropFirst().filter(duplicates.contains).count
+        let copyText = copies > 0 ? " · \(copies) exact \(copies == 1 ? "copy" : "copies")" : ""
+        let line = "\(group.count) photos" + copyText + (kept ? " · kept" : "")
+        HStack {
+            VStack(alignment: .leading, spacing: 1) {
+                if let date = dates[group[0]] {
+                    Text(date.formatted(date: .abbreviated, time: .shortened)).font(.caption.bold())
+                }
+                Text(line).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if mode == .review {
+                Button(kept ? "Review again" : "Keep all") { toggleKept(group, kept: kept) }
+                    .font(.caption.bold())
+                    .padding(.trailing, 8)
+            }
+            Button(isKeptBest(group) ? "Undo" : "Keep best") { toggleBest(group) }
+                .font(.caption.bold())
+        }
+        .padding(.horizontal)
+    }
+
+    private func toggleKept(_ group: [String], kept: Bool) {
+        if kept { cleanup.reviewAgain(group) } else { chosen.subtract(group); cleanup.keepTogether(group) }
+    }
+
+    private func toggleBest(_ group: [String]) {
+        if isKeptBest(group) { chosen.subtract(group) } else { keepBest(group) }
+    }
+
+    @ViewBuilder private func bestLabel(_ id: String, in group: [String]) -> some View {
+        if grouped && id == group.first {
+            let text: String = Cleanup.shared.bestReasons[id].map { "Best: \($0)" } ?? "Best"
+            Text(text).font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 2)
+                .background(.ultraThinMaterial, in: Capsule()).padding(4)
+        }
+    }
+
+    private func tile(_ id: String, in group: [String]) -> some View {
+        Thumbnail(id: id, side: 300)
+            .opacity(chosen.contains(id) ? 0.5 : 1)
+            .overlay(alignment: .topTrailing) { MarkButton(id: id, chosen: $chosen) }
+            .overlay(alignment: .bottomLeading) { bestLabel(id, in: group) }
+            .onTapGesture { viewing = Viewing(id: id) }
+            .accessibilityAddTraits(.isButton)
+    }
+
+    @ViewBuilder private func row(_ group: [String], index: Int, keptFrom: Int) -> some View {
+        if grouped, group.count > 1 {
+            if mode == .review, index == keptFrom {
+                Text("Kept sets").font(.headline).padding(.horizontal).padding(.top, 8)
+            }
+            header(group, kept: index >= keptFrom)
+        }
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 2)], spacing: 2) {
+            ForEach(group, id: \.self) { id in tile(id, in: group) }
+        }
+        if grouped { Divider() }
+    }
+
+    private var scroller: some View {
+        let list = shown
+        let keptFrom: Int = mode == .review ? (list.firstIndex(where: isKept) ?? list.count) : list.count
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
-                let list = shown
-                let keptFrom = mode == .review ? (list.firstIndex(where: isKept) ?? list.count) : list.count
                 ForEach(list.indices, id: \.self) { index in
-                    let group = list[index]
-                    if grouped, group.count > 1 {
-                        let copies = group.dropFirst().filter(duplicates.contains).count
-                        let kept = index >= keptFrom
-                        if mode == .review, index == keptFrom {
-                            Text("Kept sets").font(.headline).padding(.horizontal).padding(.top, 8)
-                        }
-                        HStack {
-                            VStack(alignment: .leading, spacing: 1) {
-                                if let date = dates[group[0]] {
-                                    Text(date.formatted(date: .abbreviated, time: .shortened)).font(.caption.bold())
-                                }
-                                Text("\(group.count) photos" + (copies > 0 ? " · \(copies) exact \(copies == 1 ? "copy" : "copies")" : "") + (kept ? " · kept" : ""))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            HStack(spacing: 0) {
-                                if mode == .review {
-                                    Button(kept ? "Review again" : "Keep all") {
-                                        if kept { cleanup.reviewAgain(group) } else { chosen.subtract(group); cleanup.keepTogether(group) }
-                                    }
-                                    .font(.caption.bold())
-                                    .padding(.trailing, 8)
-                                }
-                                Button(isKeptBest(group) ? "Undo" : "Keep best") {
-                                    if isKeptBest(group) { chosen.subtract(group) } else { keepBest(group) }
-                                }
-                                .font(.caption.bold())
-                            }
-                        }
-                        .padding(.horizontal)
-                    }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 2)], spacing: 2) {
-                        ForEach(group, id: \.self) { id in
-                            Thumbnail(id: id, side: 300)
-                                .opacity(chosen.contains(id) ? 0.5 : 1)
-                                .overlay(alignment: .topTrailing) { MarkButton(id: id, chosen: $chosen) }
-                                .overlay(alignment: .bottomLeading) {
-                                    if grouped && id == group.first {
-                                        Text(Cleanup.shared.bestReasons[id].map { "Best: \($0)" } ?? "Best").font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 2)
-                                            .background(.ultraThinMaterial, in: Capsule()).padding(4)
-                                    }
-                                }
-                                .onTapGesture { viewing = Viewing(id: id) }
-                                .accessibilityAddTraits(.isButton)
-                        }
-                    }
-                    if grouped { Divider() }
+                    row(list[index], index: index, keptFrom: keptFrom)
                 }
             }
         }
@@ -987,6 +1002,10 @@ struct PickView: View {
                     .disabled(chosen.isEmpty)
             }
         }
+    }
+
+    var body: some View {
+        scroller
         .task(id: chosen) {
             // Check the marked photos with the laptop while you look, so Delete is quick.
             try? await Task.sleep(nanoseconds: 600_000_000)
