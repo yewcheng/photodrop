@@ -11,6 +11,9 @@ private struct StopRun: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// The laptop has no copy it can reach right now (e.g. only on a desktop it can't see).
+struct MediaMissing: Error {}
+
 private struct FileRejected: LocalizedError {
     let code: Int
     var errorDescription: String? { "The laptop rejected this file (\(code))." }
@@ -632,6 +635,18 @@ final class Uploader: ObservableObject {
                   (response as? HTTPURLResponse)?.statusCode == 200 else { return } // tried again on the next refresh
         }
         Diag.markSent(mark)
+    }
+
+    /// Downloads a transferred file for History, through the app's own connection: it carries the pairing
+    /// key and trusts the laptop's certificate, which a plain image loader doesn't, so the laptop refused it.
+    func downloadMedia(key: String, name: String) async throws -> URL {
+        guard let url = mediaURL(key: key) else { throw URLError(.badURL) }
+        let (temp, response) = try await session.download(from: url)
+        if (response as? HTTPURLResponse)?.statusCode == 404 { throw MediaMissing() }
+        try Self.check(response)
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("view-\(UUID().uuidString)-\(name)")
+        try FileManager.default.moveItem(at: temp, to: dest)
+        return dest
     }
 
     func mediaURL(key: String) -> URL? {

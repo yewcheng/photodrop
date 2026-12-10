@@ -418,7 +418,7 @@ private struct HistoryTab: View {
                     if uploader.history.isEmpty { Text("Nothing transferred yet.").foregroundStyle(.secondary) }
                     ForEach(uploader.history) { row in
                         NavigationLink {
-                            TransferredMediaView(row: row, url: uploader.mediaURL(key: row.key))
+                            TransferredMediaView(row: row, uploader: uploader)
                         } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack {
@@ -447,7 +447,10 @@ private struct HistoryTab: View {
 /// Loads from the laptop or desktop, not the phone, so it still works after the phone's copy is deleted.
 private struct TransferredMediaView: View {
     let row: HistoryRow
-    let url: URL?
+    @ObservedObject var uploader: Uploader
+    @State private var file: URL?
+    @State private var image: UIImage?
+    @State private var failure: String?
 
     private var isVideo: Bool {
         ["mov", "mp4", "m4v"].contains((row.name as NSString).pathExtension.lowercased())
@@ -455,20 +458,36 @@ private struct TransferredMediaView: View {
 
     var body: some View {
         Group {
-            if let url, isVideo {
-                VideoPlayer(player: AVPlayer(url: url))
-            } else if let url {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image): image.resizable().scaledToFit()
-                    case .failure: Text("Not available. If it's on the desktop, the laptop must be able to reach it.").padding()
-                    default: ProgressView()
-                    }
-                }
-            } else {
+            if uploader.mediaURL(key: row.key) == nil {
                 Text("Add the laptop address in Settings.")
+            } else if let failure {
+                Text(failure).padding()
+            } else if let file, isVideo {
+                VideoPlayer(player: AVPlayer(url: file))
+            } else if let image {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                ProgressView("Loading from the laptop…")
             }
         }
+        .task(id: row.key) {
+            do {
+                let downloaded = try await uploader.downloadMedia(key: row.key, name: row.name)
+                file = downloaded
+                if !isVideo {
+                    image = await Task.detached(priority: .userInitiated) { UIImage(contentsOfFile: downloaded.path) }.value
+                    if image == nil { failure = "This file couldn't be shown on the phone." }
+                }
+            } catch let error as URLError {
+                failure = "Couldn't reach the laptop: \(error.localizedDescription)"
+            } catch is MediaMissing {
+                failure = "Not available. If it's on the desktop, the laptop must be able to reach it."
+            } catch {
+                // A refusal or laptop error says why.
+                failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+        .onDisappear { if let file { try? FileManager.default.removeItem(at: file) } }
         .navigationTitle(row.name)
         .navigationBarTitleDisplayMode(.inline)
     }
