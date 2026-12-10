@@ -334,7 +334,11 @@ final class Uploader: ObservableObject {
 
     /// Asks the laptop about these items' copies, ahead of a delete. Quiet if it can't be reached.
     func precheck(ids: Set<String>) async {
-        let keys = media.filter { ids.contains($0.id) }.flatMap { $0.keys.compactMap { $0 } }
+        // Searching ~100,000 items happens off the main thread: on it, each Keep best made scrolling stall.
+        let all = media
+        let keys = await Task.detached(priority: .utility) {
+            all.filter { ids.contains($0.id) }.flatMap { $0.keys.compactMap { $0 } }
+        }.value
         let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > 120 }) ?? true }
         guard !stale.isEmpty else { return }
         _ = try? await checkPresent(stale)
