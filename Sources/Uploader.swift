@@ -207,7 +207,7 @@ final class Uploader: ObservableObject {
     // MARK: Library
 
     /// Originals plus any edited versions. Thumbnails and internal edit data are skipped.
-    private nonisolated static let wanted: Set<PHAssetResourceType> = [
+    nonisolated static let wanted: Set<PHAssetResourceType> = [
         .photo, .alternatePhoto, .fullSizePhoto, .video, .fullSizeVideo, .pairedVideo, .fullSizePairedVideo, .audio,
     ]
 
@@ -706,7 +706,7 @@ final class Uploader: ObservableObject {
         return (resource.value(forKey: "fileSize") as? NSNumber)?.int64Value
     }
 
-    private nonisolated static func key(_ name: String, _ size: Int64?) -> String? {
+    nonisolated static func key(_ name: String, _ size: Int64?) -> String? {
         size.map { "\(name.lowercased())|\($0)" }
     }
 
@@ -1132,21 +1132,30 @@ final class Uploader: ObservableObject {
         var items = plan.makeIterator()
         var queued: [(item: Media, resource: PHAssetResource, name: String)] = []
         deferred = []
-        func nextLocal() -> (item: Media, resource: PHAssetResource, name: String)? {
+        func nextLocal() async -> (item: Media, resource: PHAssetResource, name: String)? {
             while queued.isEmpty, let item = items.next() {
                 // The total was counted from the saved library list; the photo may have changed since
                 // (deleted, edited, or a file already sent). Keep "X of Y" honest so it ends at Y of Y.
                 let expected = item.keys.filter { !isKnown($0) }.count
-                guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil).firstObject else {
+                // Looked up off the main thread: with thousands of iCloud-only photos skipped in a row on the
+                // first pass, doing this on the main thread froze the app until iOS's watchdog killed it.
+                let id = item.id
+                let files: [(resource: PHAssetResource, name: String, key: String?)]? = await Task.detached(priority: .utility) {
+                    guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
+                    let resources = PHAssetResource.assetResources(for: asset).filter { Uploader.wanted.contains($0.type) }
+                    return resources.map { resource in
+                        let name = Uploader.remoteName(resource, in: resources)
+                        return (resource, name, Uploader.key(name, Uploader.size(of: resource)))
+                    }
+                }.value
+                guard let files else {
                     batchDone += expected
                     continue
                 }
-                let resources = PHAssetResource.assetResources(for: asset).filter { Self.wanted.contains($0.type) }
                 failed[item.id] = nil
                 var found = 0
-                for resource in resources {
-                    let name = Self.remoteName(resource, in: resources)
-                    if !isKnown(Self.key(name, Self.size(of: resource))) { queued.append((item, resource, name)); found += 1 }
+                for file in files where !isKnown(file.key) {
+                    queued.append((item, file.resource, file.name)); found += 1
                 }
                 if found < expected { batchDone += expected - found } else if found > expected { batchTotal += found - expected }
             }
@@ -1154,8 +1163,8 @@ final class Uploader: ObservableObject {
         }
         // Files already on the phone go first; ones stored only in iCloud wait until those are done,
         // so slow iCloud downloads don't hold the whole send up.
-        func nextJob() -> (item: Media, resource: PHAssetResource, name: String, iCloud: Bool)? {
-            if let local = nextLocal() { return (local.item, local.resource, local.name, false) }
+        func nextJob() async -> (item: Media, resource: PHAssetResource, name: String, iCloud: Bool)? {
+            if let local = await nextLocal() { return (local.item, local.resource, local.name, false) }
             guard !deferred.isEmpty else { return nil }
             let later = deferred.removeFirst()
             return (later.item, later.resource, later.name, true)
@@ -1165,14 +1174,14 @@ final class Uploader: ObservableObject {
             // Cool mode: one at a time, for less heat and battery at the cost of speed.
             var inFlight = 0
             for _ in 0..<(UserDefaults.standard.bool(forKey: "coolMode") ? 1 : Self.parallelSends) {
-                guard let job = nextJob() else { break }
+                guard let job = await nextJob() else { break }
                 inFlight += 1
                 group.addTask { try await self.sendOne(job.resource, name: job.name, item: job.item, base: base, iCloud: job.iCloud) }
             }
             while inFlight > 0, try await group.next() != nil {
                 inFlight -= 1
                 // A file found to be in iCloud goes back on the later list, so check again after each finishes.
-                while inFlight < (UserDefaults.standard.bool(forKey: "coolMode") ? 1 : Self.parallelSends), let job = nextJob() {
+                while inFlight < (UserDefaults.standard.bool(forKey: "coolMode") ? 1 : Self.parallelSends), let job = await nextJob() {
                     inFlight += 1
                     group.addTask { try await self.sendOne(job.resource, name: job.name, item: job.item, base: base, iCloud: job.iCloud) }
                 }
@@ -1196,7 +1205,8 @@ final class Uploader: ObservableObject {
             status = "Waiting for Wi-Fi to carry on (Wi-Fi only is on in Settings)…"
             try await Task.sleep(nanoseconds: 5_000_000_000)
         }
-        status = "Preparing \(resource.originalFilename)"
+        // Not on the quick first pass: thousands of iCloud-only photos skipped in a row redrew the screen for each one.
+        if iCloud { status = "Preparing \(resource.originalFilename)" }
         do {
             try await Self.retrying("send \(resource.originalFilename)", forever: true,
                                     waiting: { [weak self] in self?.status = $0 }) {
