@@ -871,6 +871,59 @@ struct PickView: View {
     private func isKept(_ group: [String]) -> Bool { mode == .review && group.allSatisfy(kept.contains) }
     enum Order: String, CaseIterable { case newest = "Newest first", oldest = "Oldest first", biggest = "Most space" }
     @AppStorage("similarOrder") private var order: Order = .newest
+    enum Kind: String, CaseIterable { case all = "All sets", people = "With people", scenery = "No people (scenery)" }
+    @AppStorage("similarKind") private var kind: Kind = .all
+    /// Whether each set (by its first photo) has people in it, worked out once with Vision and saved.
+    @State private var people: [String: Bool] = [:]
+    @State private var peopleProgress: (done: Int, total: Int)?
+
+    private nonisolated static var peopleURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("people-sets.json")
+    }
+
+    /// People in the photo: a body or a face, found on a small copy so it's quick.
+    private nonisolated static func hasPeople(_ id: String) -> Bool {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return false }
+        let options = PHImageRequestOptions()
+        options.isSynchronous = true
+        options.deliveryMode = .fastFormat
+        options.isNetworkAccessAllowed = false
+        var image: CGImage?
+        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 512, height: 512), contentMode: .aspectFit, options: options) { result, _ in
+            image = result?.cgImage
+        }
+        guard let image else { return false }
+        let bodies = VNDetectHumanRectanglesRequest()
+        let faces = VNDetectFaceRectanglesRequest()
+        try? VNImageRequestHandler(cgImage: image).perform([bodies, faces])
+        let body = (bodies.results ?? []).contains { $0.confidence > 0.5 }
+        return body || !(faces.results ?? []).isEmpty
+    }
+
+    /// Checks the sets not checked before, in the background, a batch at a time so the list fills in as it goes.
+    private func checkPeople() async {
+        if people.isEmpty {
+            people = await Task.detached(priority: .utility) {
+                (try? JSONDecoder().decode([String: Bool].self, from: Data(contentsOf: Self.peopleURL))) ?? [:]
+            }.value
+            reorder()
+        }
+        let missing = groups.compactMap(\.first).filter { people[$0] == nil }
+        guard !missing.isEmpty else { peopleProgress = nil; return }
+        for start in stride(from: 0, to: missing.count, by: 40) {
+            if Task.isCancelled { break }
+            peopleProgress = (start, missing.count)
+            let chunk = Array(missing[start..<min(start + 40, missing.count)])
+            let found = await Task.detached(priority: .utility) {
+                Dictionary(uniqueKeysWithValues: chunk.map { ($0, Self.hasPeople($0)) })
+            }.value
+            people.merge(found) { $1 }
+            reorder()
+            let snapshot = people
+            Task.detached(priority: .utility) { try? JSONEncoder().encode(snapshot).write(to: Self.peopleURL, options: .atomic) }
+        }
+        peopleProgress = nil
+    }
 
     private func sorted(_ sets: [[String]]) -> [[String]] {
         switch order {
@@ -886,11 +939,15 @@ struct PickView: View {
     /// Kept sets last, so the ones still to decide on come first; each part in the chosen order.
     private func reorder() {
         guard mode == .review else { ordered = groups; keptStart = groups.count; return }
-        let open = sorted(groups.filter { !isKept($0) })
-        ordered = open + sorted(groups.filter(isKept))
+        // With people / no people: sets not checked yet are left out until they are.
+        let base = kind == .all ? groups : groups.filter { set in
+            set.first.flatMap { people[$0] }.map { $0 == (kind == .people) } ?? false
+        }
+        let open = sorted(base.filter { !isKept($0) })
+        ordered = open + sorted(base.filter(isKept))
         keptStart = open.count
     }
-    private var shown: [[String]] { ordered.isEmpty ? groups : ordered }
+    private var shown: [[String]] { ordered.isEmpty && kind == .all ? groups : ordered }
     /// Nothing is marked until you mark it.
     @State private var chosen: Set<String> = []
     @State private var viewing: Viewing?
@@ -1026,7 +1083,8 @@ struct PickView: View {
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .top) {
             // The result of the last delete, here too: otherwise a refusal is only shown a screen back.
-            Text(uploader.deleteMessage ?? (grouped ? "Keep best marks the rest of a group. Select does every group at once." : "Tap to view. Tap the circle to mark for deletion."))
+            Text(uploader.deleteMessage ?? peopleProgress.map { "Looking for people: \($0.done) of \($0.total) sets. The list fills in as it goes." }
+                 ?? (grouped ? "Keep best marks the rest of a group. Select does every group at once." : "Tap to view. Tap the circle to mark for deletion."))
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(6).background(.bar)
         }
         .toolbar {
@@ -1036,6 +1094,9 @@ struct PickView: View {
                         if mode == .review {
                             Picker("Order", selection: $order) {
                                 ForEach(Order.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                            }
+                            Picker("Show", selection: $kind) {
+                                ForEach(Kind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                             }
                         }
                         Button("Keep best in every group") { groups.filter { !isKept($0) }.forEach(keepBest) }
@@ -1079,6 +1140,8 @@ struct PickView: View {
         .onAppear { kept = cleanup.keptSimilar; reorder() }
         .onReceive(Cleanup.shared.$keptSimilar.dropFirst()) { kept = $0; reorder() }
         .onChange(of: order) { _ in reorder() }
+        .onChange(of: kind) { _ in reorder() }
+        .task(id: kind) { if mode == .review, kind != .all { await checkPeople() } }
         .onChange(of: dates.count) { _ in reorder() }
         .onChange(of: groups.count) { _ in reorder() }
         .task(id: groups.count) {
