@@ -101,7 +101,20 @@ final class Uploader: ObservableObject {
     @Published var status = "Ready"
     @Published var batchDone = 0 { didSet { reportContinued() } }
     @Published var batchTotal = 0
-    @Published var bytesDone: Int64 = 0 { didSet { reportContinued() } }
+    @Published var bytesDone: Int64 = 0 { didSet { reportContinued(); sampleSpeed() } }
+    /// Bytes a second over the last 10 seconds, updated at most once a second; nil until there's enough to tell.
+    @Published private(set) var speed: Double?
+    private var speedSamples: [(Date, Int64)] = []
+
+    private func sampleSpeed() {
+        let now = Date()
+        if let last = speedSamples.last, now.timeIntervalSince(last.0) < 1, bytesDone >= last.1 { return }
+        if let last = speedSamples.last, bytesDone < last.1 { speedSamples = [] } // a new send started
+        speedSamples.append((now, bytesDone))
+        speedSamples.removeAll { now.timeIntervalSince($0.0) > 10 }
+        guard let first = speedSamples.first, now.timeIntervalSince(first.0) >= 3 else { speed = nil; return }
+        speed = Double(bytesDone - first.1) / now.timeIntervalSince(first.0)
+    }
     @Published var bytesTotal: Int64 = 0
     @Published var batchStarted = Date()
     @Published var lastError: String?
@@ -540,11 +553,15 @@ final class Uploader: ObservableObject {
         while true {
             do {
                 return try await work()
-            } catch let error as URLError where blips.contains(error.code) && (forever || attempt < 4) {
+            } catch let error as URLError where error.code == .networkConnectionLost && attempt == 0 {
+                // Usually a kept-open connection the laptop had already closed: a fresh one works at once, no wait.
+                attempt = 1
+                continue
+            } catch let error as URLError where blips.contains(error.code) && (forever || attempt < 5) {
                 attempt += 1
                 if attempt == 1 || attempt % 20 == 0 { Diag.note("\(what): \(error.code.rawValue), trying again (\(attempt))") }
-                if attempt > 2 { waiting?("Can't reach the laptop right now. Trying again every 15 seconds…") }
-                try await Task.sleep(nanoseconds: UInt64(min(attempt * 3, 15)) * 1_000_000_000) // 3, 6, 9, 12, then every 15 seconds
+                if attempt > 3 { waiting?("Can't reach the laptop right now. Trying again every 15 seconds…") }
+                try await Task.sleep(nanoseconds: UInt64(min((attempt - 1) * 3, 15)) * 1_000_000_000) // 3, 6, 9, 12, then every 15 seconds
             }
         }
     }
@@ -669,6 +686,8 @@ final class Uploader: ObservableObject {
     /// When the laptop last answered.
     @Published private(set) var lastContact: Date?
 
+    private var lastManifestData: Data?
+
     func refresh() async {
         guard let base = baseURL else { return }
         connecting = true
@@ -676,14 +695,24 @@ final class Uploader: ObservableObject {
         do {
             let (data, response) = try await Self.retrying("manifest") { try await self.session.data(from: base.appendingPathComponent("manifest")) }
             try Self.check(response)
-            let latest = try JSONDecoder().decode(Manifest.self, from: data)
-            manifest = latest
             lastContact = Date()
-            desktopKeys = Set(latest.verified).union(latest.archive)
-            laptopKeys = Set(latest.holding)
-            moveTotal = latest.holding.isEmpty ? 0 : max(moveTotal, latest.holding.count)
-            verifiedKeys = Set(latest.verified)
-            updateCounts()
+            // This runs every 20 seconds and the list holds every file (several MB). Unchanged, it's skipped;
+            // changed, it's decoded off the main thread. Both used to stall scrolling and redraw every screen.
+            if data != lastManifestData || manifest == nil {
+                lastManifestData = data
+                let decoded = try await Task.detached(priority: .utility) { () -> (Manifest, Set<String>, Set<String>, Set<String>) in
+                    let latest = try JSONDecoder().decode(Manifest.self, from: data)
+                    let verified = Set(latest.verified)
+                    return (latest, verified.union(latest.archive), Set(latest.holding), verified)
+                }.value
+                let latest = decoded.0
+                manifest = latest
+                desktopKeys = decoded.1
+                laptopKeys = decoded.2
+                verifiedKeys = decoded.3
+                moveTotal = latest.holding.isEmpty ? 0 : max(moveTotal, latest.holding.count)
+                updateCounts()
+            }
             if let notes = Diag.takePrevious() {
                 var request = URLRequest(url: base.appendingPathComponent("diag"))
                 request.httpMethod = "POST"
@@ -773,7 +802,7 @@ final class Uploader: ObservableObject {
 
     /// Ids still to send. Failed items wait for a manual retry so one bad file can't loop forever.
     private var autoQueue: Set<String> {
-        Set(media.filter { state(of: $0) == .pending && failed[$0.id] == nil }.map(\.id))
+        pendingIds.filter { failed[$0] == nil } // worked out in the background by updateCounts, not again every 20 seconds
     }
 
     /// Called every 20 seconds while the app is open.

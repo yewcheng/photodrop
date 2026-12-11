@@ -180,6 +180,25 @@ private struct BackupTab: View {
         return notes.isEmpty ? nil : notes.joined(separator: "\n\n")
     }
 
+    /// Current send speed, coloured: green fast, orange medium, red slow.
+    private struct SpeedRow: View {
+        let speed: Double?
+
+        var body: some View {
+            LabeledContent("Speed") {
+                if let speed {
+                    let megabytes = speed / 1_000_000
+                    let colour: Color = megabytes >= 5 ? .green : megabytes >= 1 ? .orange : .red
+                    Text("\(ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file))/s")
+                        .foregroundStyle(colour)
+                        .monospacedDigit()
+                } else {
+                    Text("Measuring…").foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     /// Measured from this batch's own speed, so it includes time spent fetching from iCloud.
     private var timeLeft: String {
         let elapsed = Date().timeIntervalSince(uploader.batchStarted)
@@ -196,6 +215,7 @@ private struct BackupTab: View {
             if uploader.running {
                 TransferProgress(uploader: uploader)
                 LabeledContent("Time left", value: timeLeft)
+                SpeedRow(speed: uploader.speed)
                 Button("Stop", role: .destructive) { uploader.stop() }
             } else {
                 Button("Send everything not sent yet") {
