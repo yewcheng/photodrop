@@ -1198,9 +1198,10 @@ private struct FullMedia: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: id) {
             let id = id
-            guard let asset = await Task.detached(priority: .userInitiated) {
+            let found = await Task.detached(priority: .userInitiated) {
                 PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
-            }.value else { return }
+            }.value
+            guard let asset = found else { return }
             if asset.mediaType == .video {
                 let options = PHVideoRequestOptions()
                 options.isNetworkAccessAllowed = true
