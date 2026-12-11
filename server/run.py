@@ -16,9 +16,11 @@ async def main() -> None:
     server.ensure_cert()
     # Started hidden with no console, so requests and errors go to a file for diagnosing phone problems.
     logging.basicConfig(filename=server.ROOT / "receiver.log", level=logging.INFO, format="%(asctime)s %(message)s")
-    local = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=8860, log_config=None))
+    # Connections stay open for 2 minutes between requests (uvicorn's default is 5 seconds). The phone reuses them,
+    # and a connection closed under it failed with "connection lost" (-1005) and a retry.
+    local = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=8860, log_config=None, timeout_keep_alive=120))
     lan = uvicorn.Server(uvicorn.Config(
-        server.app, host="0.0.0.0", port=server.LAN_PORT, lifespan="off", log_config=None,
+        server.app, host="0.0.0.0", port=server.LAN_PORT, lifespan="off", log_config=None, timeout_keep_alive=120,
         ssl_certfile=str(server.CERT), ssl_keyfile=str(server.CERT_KEY),
     ))
     await asyncio.gather(local.serve(), lan.serve())
