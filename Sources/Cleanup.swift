@@ -931,10 +931,12 @@ struct PickView: View {
             Spacer()
             if mode == .review {
                 Button(kept ? "Review again" : "Keep all") { toggleKept(group, kept: kept) }
+                    .buttonStyle(.borderless) // in a list row, plain buttons all fire on any tap in the row
                     .font(.caption.bold())
                     .padding(.trailing, 8)
             }
             Button(isKeptBest(group) ? "Undo" : "Keep best") { toggleBest(group) }
+                .buttonStyle(.borderless)
                 .font(.caption.bold())
         }
         .padding(.horizontal)
@@ -1037,7 +1039,12 @@ struct PickView: View {
                 }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button("Delete \(chosen.count)", role: .destructive) { confirming = true }
+                Button("Delete \(chosen.count)", role: .destructive) {
+                    confirming = true
+                    // Anything not confirmed yet is checked while the question is on screen, not after it.
+                    let marked = chosen
+                    Task { await uploader.precheck(ids: marked) }
+                }
                     .disabled(chosen.isEmpty)
             }
         }
@@ -1045,6 +1052,7 @@ struct PickView: View {
 
     var body: some View {
         scroller
+        .onChange(of: chosen) { _ in if uploader.deleteMessage != nil { uploader.deleteMessage = nil } }
         .task(id: chosen) {
             // Check the marked photos with the laptop while you look, so Delete is quick.
             try? await Task.sleep(nanoseconds: 1_500_000_000) // once you've paused, not between taps
@@ -1103,6 +1111,7 @@ private struct MarkButton: View {
                 .background(Circle().fill(Color.black.opacity(0.3)))
                 .padding(6)
         }
+        .buttonStyle(.borderless) // so it gets its own tap inside a list row
         .accessibilityLabel(marked ? "Marked for deletion" : "Mark for deletion")
     }
 }

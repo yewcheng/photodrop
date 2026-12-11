@@ -333,13 +333,16 @@ final class Uploader: ObservableObject {
     private var presentAt: [String: Date] = [:]
 
     /// Asks the laptop about these items' copies, ahead of a delete. Quiet if it can't be reached.
+    /// How long a desktop copy counts as confirmed: long enough to review many sets, then press Delete without a wait.
+    static let presentFor: TimeInterval = 15 * 60
+
     func precheck(ids: Set<String>) async {
         // Searching ~100,000 items happens off the main thread: on it, each Keep best made scrolling stall.
         let all = media
         let keys = await Task.detached(priority: .utility) {
             all.filter { ids.contains($0.id) }.flatMap { $0.keys.compactMap { $0 } }
         }.value
-        let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > 120 }) ?? true }
+        let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > Self.presentFor }) ?? true }
         guard !stale.isEmpty else { return }
         _ = try? await checkPresent(stale)
     }
@@ -360,12 +363,14 @@ final class Uploader: ObservableObject {
 
     func deleteFromPhone(ids: Set<String>) async {
         guard baseURL != nil else { return }
-        let items = media.filter { ids.contains($0.id) }
+        // Searching the whole library happens off the main thread, so pressing Delete doesn't freeze.
+        let all = media
+        let items = await Task.detached(priority: .userInitiated) { all.filter { ids.contains($0.id) } }.value
         do {
-            // Ask again right now: the database says it was verified, this says it's still there.
-            // Copies confirmed in the last two minutes (while marking) aren't asked about again.
+            // Ask again: the database says it was verified, this says it's still there.
+            // Copies confirmed while marking, in the last 15 minutes, aren't asked about again.
             let keys = items.flatMap { $0.keys.compactMap { $0 } }
-            let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > 120 }) ?? true }
+            let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > Self.presentFor }) ?? true }
             Diag.note("delete: \(items.count) items, asking laptop about \(stale.count) keys")
             if !stale.isEmpty {
                 deleteMessage = "Checking the desktop still has them…"
