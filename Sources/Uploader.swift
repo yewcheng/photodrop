@@ -149,6 +149,22 @@ final class Uploader: ObservableObject {
         return session
     }
 
+    private var quickCache: (token: String?, session: URLSession)?
+    /// For short questions (status, still on the desktop?, history): its own connections, so they never
+    /// queue behind five large uploads. iOS allows only a few connections per host in one session.
+    private var quickSession: URLSession {
+        let token = Pairing.token
+        if let quickCache, quickCache.token == token { return quickCache.session }
+        quickCache?.session.finishTasksAndInvalidate()
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 120
+        if let token { config.httpAdditionalHeaders = ["X-PhotoDrop-Token": token] }
+        let session = URLSession(configuration: config, delegate: CertPin(), delegateQueue: nil)
+        quickCache = (token, session)
+        return session
+    }
+
     private init() {
         UserDefaults.standard.register(defaults: ["wifiOnly": true, "batchLimit": 500])
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -182,7 +198,7 @@ final class Uploader: ObservableObject {
         guard onWiFi, !usingHomeNetwork else { if !onWiFi { usingHomeNetwork = false }; return }
         var probe = URLRequest(url: lanURL.appendingPathComponent("manifest"))
         probe.timeoutInterval = 4
-        if let (_, response) = try? await session.data(for: probe), (response as? HTTPURLResponse)?.statusCode == 200 {
+        if let (_, response) = try? await quickSession.data(for: probe), (response as? HTTPURLResponse)?.statusCode == 200 {
             usingHomeNetwork = true
             Diag.note("route: home network")
         }
@@ -400,7 +416,7 @@ final class Uploader: ObservableObject {
         request.httpBody = try JSONEncoder().encode(keys)
         // A quick question: 20 seconds, not the 5 minutes a send gets, or a stuck one kept "Checking…" up for ages.
         request.timeoutInterval = 20
-        let (data, response) = try await Self.retrying("still-there", waiting: waiting) { try await self.session.data(for: request) }
+        let (data, response) = try await Self.retrying("still-there", waiting: waiting) { try await self.quickSession.data(for: request) }
         try Self.check(response)
         let present = Set(try JSONDecoder().decode([String].self, from: data))
         let now = Date()
@@ -757,7 +773,7 @@ final class Uploader: ObservableObject {
         connecting = true
         defer { connecting = false }
         do {
-            let (data, response) = try await Self.retrying("manifest") { try await self.session.data(from: base.appendingPathComponent("manifest")) }
+            let (data, response) = try await Self.retrying("manifest") { try await self.quickSession.data(from: base.appendingPathComponent("manifest")) }
             try Self.check(response)
             lastContact = Date()
             // This runs every 20 seconds and the list holds every file (several MB). Unchanged, it's skipped;
@@ -839,7 +855,7 @@ final class Uploader: ObservableObject {
 
     func loadHistory() async {
         guard let base = baseURL else { return }
-        if let (data, response) = try? await Self.retrying("history", { try await self.session.data(from: base.appendingPathComponent("history")) }),
+        if let (data, response) = try? await Self.retrying("history", { try await self.quickSession.data(from: base.appendingPathComponent("history")) }),
            (try? Self.check(response)) != nil,
            let rows = try? JSONDecoder().decode([HistoryRow].self, from: data) {
             history = rows
