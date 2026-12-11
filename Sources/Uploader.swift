@@ -117,7 +117,11 @@ final class Uploader: ObservableObject {
         speedSamples.append((now, bytesDone))
         speedSamples.removeAll { now.timeIntervalSince($0.0) > 10 }
         guard let first = speedSamples.first, now.timeIntervalSince(first.0) >= 3 else { speed = nil; return }
-        speed = Double(bytesDone - first.1) / now.timeIntervalSince(first.0)
+        let measured = Double(bytesDone - first.1) / now.timeIntervalSince(first.0)
+        speed = measured
+        if running, homeReachable {
+            routeSpeed[usingHomeNetwork] = routeSpeed[usingHomeNetwork].map { $0 * 0.8 + measured * 0.2 } ?? measured
+        }
     }
     @Published var bytesTotal: Int64 = 0
     @Published var batchStarted = Date()
@@ -195,12 +199,62 @@ final class Uploader: ObservableObject {
         UserDefaults.standard.set(lan, forKey: "lanURL")
         UserDefaults.standard.set(lanURL.host, forKey: "lanHost")
         UserDefaults.standard.set(cert, forKey: "lanCert")
-        guard onWiFi, !usingHomeNetwork else { if !onWiFi { usingHomeNetwork = false }; return }
-        var probe = URLRequest(url: lanURL.appendingPathComponent("manifest"))
-        probe.timeoutInterval = 4
-        if let (_, response) = try? await quickSession.data(for: probe), (response as? HTTPURLResponse)?.statusCode == 200 {
-            usingHomeNetwork = true
-            Diag.note("route: home network")
+        guard onWiFi else { usingHomeNetwork = false; homeReachable = false; return }
+        if !usingHomeNetwork {
+            var probe = URLRequest(url: lanURL.appendingPathComponent("manifest"))
+            probe.timeoutInterval = 4
+            let answered = (try? await quickSession.data(for: probe)).map { ($0.1 as? HTTPURLResponse)?.statusCode == 200 } ?? false
+            homeReachable = answered
+            // Home Wi-Fi is the default; Tailscale is kept only when it measured faster, or while it's being tried.
+            if answered, !preferPaired, routeTrialUntil == nil {
+                usingHomeNetwork = true
+                Diag.note("route: home network")
+            }
+        } else {
+            homeReachable = true
+        }
+        await compareRoutes()
+    }
+
+    // MARK: Route speed check
+
+    /// Whether the laptop's home-network address answered the last time it was tried.
+    private var homeReachable = false
+    /// Measured send speed on each route (true = home network), averaged while sending.
+    private var routeSpeed: [Bool: Double] = [:]
+    /// Tailscale measured clearly faster than home Wi-Fi, so it's used even at home.
+    @Published private(set) var preferPaired = false
+    private var routeTrialUntil: Date?
+    private var lastRouteTrial = Date.distantPast
+
+    /// While sending with both routes available, tries the other one for a minute every 10 minutes and keeps
+    /// whichever sent faster. Called after each laptop check (every 20 seconds).
+    private func compareRoutes() async {
+        guard running, homeReachable else { routeTrialUntil = nil; return }
+        let now = Date()
+        if let until = routeTrialUntil {
+            guard now >= until else { return }
+            routeTrialUntil = nil
+            let home = routeSpeed[true] ?? 0, tailscale = routeSpeed[false] ?? 0
+            // Switch only for a clear win, so it doesn't flip back and forth on noise.
+            preferPaired = tailscale > home * 1.15
+            usingHomeNetwork = !preferPaired
+            speedSamples = []
+            Diag.note("route: home \(Int(home / 1_000))KB/s, Tailscale \(Int(tailscale / 1_000))KB/s, using \(usingHomeNetwork ? "home network" : "Tailscale")")
+        } else if now.timeIntervalSince(lastRouteTrial) > 600 {
+            lastRouteTrial = now
+            // Only try Tailscale if it answers: with it off (LocalDevVPN on, say), the trial would just stall sending.
+            if usingHomeNetwork, let paired = pairedURL {
+                var probe = URLRequest(url: paired.appendingPathComponent("manifest"))
+                probe.timeoutInterval = 4
+                let answered = (try? await quickSession.data(for: probe)).map { ($0.1 as? HTTPURLResponse)?.statusCode == 200 } ?? false
+                guard answered else { return }
+            }
+            routeTrialUntil = now.addingTimeInterval(60)
+            usingHomeNetwork.toggle()
+            routeSpeed[usingHomeNetwork] = nil // measured afresh
+            speedSamples = []
+            Diag.note("route: trying \(usingHomeNetwork ? "home network" : "Tailscale") for a minute to compare speed")
         }
     }
 
@@ -825,6 +879,7 @@ final class Uploader: ObservableObject {
             if usingHomeNetwork {
                 // Left home, or the laptop's address changed: go back to the paired route and ask again.
                 usingHomeNetwork = false
+                homeReachable = false
                 Diag.note("route: home network lost, back to the paired address")
                 await refresh()
                 return
