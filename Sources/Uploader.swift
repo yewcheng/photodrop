@@ -361,12 +361,14 @@ final class Uploader: ObservableObject {
     }
 
     @discardableResult
-    private func checkPresent(_ keys: [String]) async throws -> Set<String> {
+    private func checkPresent(_ keys: [String], waiting: ((String) -> Void)? = nil) async throws -> Set<String> {
         guard let base = baseURL else { throw URLError(.notConnectedToInternet) }
         var request = URLRequest(url: base.appendingPathComponent("still-there"))
         request.httpMethod = "POST"
         request.httpBody = try JSONEncoder().encode(keys)
-        let (data, response) = try await Self.retrying("still-there") { try await self.session.data(for: request) }
+        // A quick question: 20 seconds, not the 5 minutes a send gets, or a stuck one kept "Checking…" up for ages.
+        request.timeoutInterval = 20
+        let (data, response) = try await Self.retrying("still-there", waiting: waiting) { try await self.session.data(for: request) }
         try Self.check(response)
         let present = Set(try JSONDecoder().decode([String].self, from: data))
         let now = Date()
@@ -386,13 +388,22 @@ final class Uploader: ObservableObject {
             let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > Self.presentFor }) ?? true }
             Diag.note("delete: \(items.count) items, asking laptop about \(stale.count) keys")
             if !stale.isEmpty {
-                deleteMessage = "Checking the desktop still has them…"
-                try await checkPresent(stale)
+                deleteMessage = "Checking the desktop still has \(stale.count == keys.count ? "them" : "\(stale.count) of them")…"
+                do {
+                    _ = try await checkPresent(stale, waiting: { [weak self] _ in
+                        self?.deleteMessage = "The laptop isn't answering. Trying again…"
+                    })
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Couldn't ask: still delete those confirmed in the last 15 minutes, and say what was kept.
+                    Diag.note("delete: check failed, \(error.localizedDescription)")
+                }
             }
             let present = Set(keys.filter { presentAt[$0] != nil })
             let safe = items.filter { $0.keys.allSatisfy { $0.map(present.contains) == true } }.map(\.id)
             guard !safe.isEmpty else {
-                deleteMessage = "Nothing deleted: the desktop must be reachable so its copies can be confirmed."
+                deleteMessage = "Nothing deleted: the laptop couldn't confirm the desktop has them. Check the laptop is on and try again."
                 return
             }
             Diag.note("delete: laptop confirmed \(safe.count), asking iOS")
