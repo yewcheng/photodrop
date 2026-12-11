@@ -226,6 +226,11 @@ final class Uploader: ObservableObject {
         scanning = true
         defer { scanning = false }
         if media.isEmpty {
+            // Last known desktop and laptop lists first, so the counts are right before the laptop answers.
+            if manifest == nil, let saved = try? Data(contentsOf: Self.manifestURL) {
+                try? await applyManifest(saved)
+                lastContact = nil // not heard from the laptop yet in this run
+            }
             let cached = await Task.detached(priority: .userInitiated) { Self.loadCache() }.value
             if !cached.isEmpty {
                 media = cached
@@ -726,6 +731,27 @@ final class Uploader: ObservableObject {
 
     private var lastManifestData: Data?
 
+    private nonisolated static var manifestURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("manifest.json")
+    }
+
+    /// Decoded off the main thread: the list holds every file on the laptop and desktop.
+    private func applyManifest(_ data: Data) async throws {
+        lastManifestData = data
+        let decoded = try await Task.detached(priority: .utility) { () -> (Manifest, Set<String>, Set<String>, Set<String>) in
+            let latest = try JSONDecoder().decode(Manifest.self, from: data)
+            let verified = Set(latest.verified)
+            return (latest, verified.union(latest.archive), Set(latest.holding), verified)
+        }.value
+        let latest = decoded.0
+        manifest = latest
+        desktopKeys = decoded.1
+        laptopKeys = decoded.2
+        verifiedKeys = decoded.3
+        moveTotal = latest.holding.isEmpty ? 0 : max(moveTotal, latest.holding.count)
+        updateCounts()
+    }
+
     func refresh() async {
         guard let base = baseURL else { return }
         connecting = true
@@ -737,19 +763,9 @@ final class Uploader: ObservableObject {
             // This runs every 20 seconds and the list holds every file (several MB). Unchanged, it's skipped;
             // changed, it's decoded off the main thread. Both used to stall scrolling and redraw every screen.
             if data != lastManifestData || manifest == nil {
-                lastManifestData = data
-                let decoded = try await Task.detached(priority: .utility) { () -> (Manifest, Set<String>, Set<String>, Set<String>) in
-                    let latest = try JSONDecoder().decode(Manifest.self, from: data)
-                    let verified = Set(latest.verified)
-                    return (latest, verified.union(latest.archive), Set(latest.holding), verified)
-                }.value
-                let latest = decoded.0
-                manifest = latest
-                desktopKeys = decoded.1
-                laptopKeys = decoded.2
-                verifiedKeys = decoded.3
-                moveTotal = latest.holding.isEmpty ? 0 : max(moveTotal, latest.holding.count)
-                updateCounts()
+                try await applyManifest(data)
+                // Kept on the phone, so the next launch shows what's on the desktop at once instead of starting at zero.
+                Task.detached(priority: .utility) { try? data.write(to: Self.manifestURL, options: .atomic) }
             }
             if let manifest { await pickRoute(manifest) }
             if let notes = Diag.takePrevious() {
@@ -853,9 +869,13 @@ final class Uploader: ObservableObject {
 
     /// Called every 20 seconds while the app is open.
     func autoTick() {
-        guard UserDefaults.standard.bool(forKey: "autoBackup"), !running, !media.isEmpty, !stoppedByUser, autoBlockers.isEmpty else { return }
+        // Automatic backup, or a send that was cut off when the app last closed.
+        let reopened = UserDefaults.standard.bool(forKey: "sendOpen")
+        guard UserDefaults.standard.bool(forKey: "autoBackup") || reopened, !running, !media.isEmpty, !scanning, !stoppedByUser,
+              reopened || autoBlockers.isEmpty, lastContact != nil else { return }
+        if reopened { Diag.note("carrying on the send from before the app closed") }
         let ids = autoQueue
-        if !ids.isEmpty { start(ids: ids) }
+        if ids.isEmpty { UserDefaults.standard.set(false, forKey: "sendOpen") } else { start(ids: ids) }
     }
 
     func resumeAuto() { stoppedByUser = false }
@@ -910,6 +930,8 @@ final class Uploader: ObservableObject {
         guard !running, let base = baseURL else { return }
         // Clean-up jobs carry on alongside: they only read photos on the phone, and each keeps its progress moving.
         running = true
+        // Remembered across launches: if the app is closed mid-send (an update, iOS, a crash), it carries on when reopened.
+        UserDefaults.standard.set(true, forKey: "sendOpen")
         Diag.note("start \(ids.count) items resume=\(resume) cool=\(UserDefaults.standard.bool(forKey: "coolMode"))")
         lastError = nil
         status = "Getting ready…"
@@ -968,6 +990,7 @@ final class Uploader: ObservableObject {
                 guard manifest != nil else { throw StopRun(message: lastError ?? "Can't reach the laptop.") }
                 try await run(base: base, ids: ids, limit: limit, resume: resume)
                 status = failed.isEmpty ? "Batch finished" : "Batch finished with \(failed.count) failed"
+                UserDefaults.standard.set(false, forKey: "sendOpen")
             } catch is CancellationError {
                 Diag.note("cancelled")
                 status = interruptedIds == nil ? "Stopped. Nothing is lost: send again to continue." : "Paused while PhotoDrop was in the background. It continues when you come back."
@@ -979,6 +1002,7 @@ final class Uploader: ObservableObject {
                 } else {
                     status = "Paused. Send again to continue."
                     lastError = error.localizedDescription
+                    UserDefaults.standard.set(false, forKey: "sendOpen") // an error you saw: don't retry it by itself
                 }
             }
             updateCounts()
@@ -1047,6 +1071,7 @@ final class Uploader: ObservableObject {
     #endif
 
     func stop() {
+        UserDefaults.standard.set(false, forKey: "sendOpen")
         stoppedByUser = true // otherwise automatic backup would restart it 20 seconds later
         task?.cancel()
     }
