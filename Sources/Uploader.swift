@@ -1178,7 +1178,9 @@ final class Uploader: ObservableObject {
                     batchDone += expected
                     continue
                 }
-                failed[item.id] = nil
+                // Only when there's something to clear: setting it at all redraws every screen watching the
+                // uploader, and doing that for thousands of photos in a row froze the app until iOS killed it.
+                if failed[item.id] != nil { failed[item.id] = nil }
                 var found = 0
                 for file in files where !isKnown(file.key) {
                     queued.append((item, file.resource, file.name)); found += 1
