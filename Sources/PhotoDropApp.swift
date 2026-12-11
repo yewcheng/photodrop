@@ -146,6 +146,18 @@ private struct BackupTab: View {
                         info: uploader.lastContact.map { "Last heard from \($0.formatted(.relative(presentation: .named))). The app checks every few seconds while it's open." },
                         isWarning: false)
                 InfoRow(title: "Desktop", value: manifest.desktop_online ? "Reachable" : "Offline", info: desktopInfo(manifest))
+                if let route = manifest.route {
+                    InfoRow(title: "Route", value: Self.routeLabel(route),
+                            info: route.hasPrefix("relay")
+                                ? "Tailscale is passing the traffic through one of its relay servers, which caps the speed at about 1–2 MB/s. "
+                                    + (Pairing.token == nil
+                                        ? "To skip Tailscale on the same Wi-Fi, pair once with the QR code on the laptop's pairing page; PhotoDrop then switches to your home network by itself."
+                                        : "On the same Wi-Fi as the laptop, PhotoDrop switches to your home network by itself. Turning Tailscale off and on again on both can also get a direct link.")
+                                : route == "direct" ? "Tailscale connects the phone straight to the laptop, so speed depends only on your Wi-Fi."
+                                : route == "home network" ? "The phone reaches the laptop over your home Wi-Fi without Tailscale."
+                                : "The laptop couldn't ask Tailscale how it reaches this phone.",
+                            isWarning: route.hasPrefix("relay"))
+                }
                 if manifest.desktop_online, uploader.moveTotal > 0 {
                     let done = uploader.moveTotal - manifest.holding.count
                     ProgressView(value: Double(done), total: Double(uploader.moveTotal)) {
@@ -170,6 +182,13 @@ private struct BackupTab: View {
                         info: (uploader.lastError ?? "Check that the laptop is on and connected to Tailscale.") + " PhotoDrop keeps trying every few seconds while it's open.")
             }
         }
+    }
+
+    static func routeLabel(_ route: String) -> String {
+        if route == "direct" { return "Tailscale, direct" }
+        if route.hasPrefix("relay") { return "Tailscale, via relay (slow)" }
+        if route == "home network" { return "Home Wi-Fi" }
+        return "Unknown"
     }
 
     private func desktopInfo(_ manifest: Manifest) -> String? {

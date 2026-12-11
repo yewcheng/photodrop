@@ -29,6 +29,10 @@ struct Manifest: Decodable {
     let holding_bytes: Int64
     let move_error: String?
     let laptop_free_bytes: Int64
+    /// "direct", "relay …", "home network" or "unknown"; missing from older receivers.
+    let route: String?
+    let lan: String?
+    let lan_cert: String?
 }
 
 struct HistoryRow: Decodable, Identifiable {
@@ -156,9 +160,32 @@ final class Uploader: ObservableObject {
     }
 
     private var server: String { UserDefaults.standard.string(forKey: "serverURL") ?? "" }
-    private var baseURL: URL? {
+    private var pairedURL: URL? {
         guard let url = URL(string: server.trimmingCharacters(in: .whitespaces)), url.host != nil else { return nil }
         return url
+    }
+    /// The laptop's home-network address, used instead of Tailscale while it answers: same Wi-Fi, no relay.
+    @Published private(set) var usingHomeNetwork = false
+    private var baseURL: URL? {
+        if usingHomeNetwork, let lan = UserDefaults.standard.string(forKey: "lanURL").flatMap(URL.init(string:)) { return lan }
+        return pairedURL
+    }
+
+    /// On Wi-Fi with a paired phone, try the laptop's home-network address; drop back to the paired one if it fails.
+    private func pickRoute(_ latest: Manifest) async {
+        guard let lan = latest.lan, let cert = latest.lan_cert, let lanURL = URL(string: lan),
+              Pairing.token != nil, lan != pairedURL?.absoluteString else { usingHomeNetwork = false; return }
+        // Learned over the already-trusted connection, so pinning this certificate is safe.
+        UserDefaults.standard.set(lan, forKey: "lanURL")
+        UserDefaults.standard.set(lanURL.host, forKey: "lanHost")
+        UserDefaults.standard.set(cert, forKey: "lanCert")
+        guard onWiFi, !usingHomeNetwork else { if !onWiFi { usingHomeNetwork = false }; return }
+        var probe = URLRequest(url: lanURL.appendingPathComponent("manifest"))
+        probe.timeoutInterval = 4
+        if let (_, response) = try? await session.data(for: probe), (response as? HTTPURLResponse)?.statusCode == 200 {
+            usingHomeNetwork = true
+            Diag.note("route: home network")
+        }
     }
 
     // MARK: Library
@@ -724,6 +751,7 @@ final class Uploader: ObservableObject {
                 moveTotal = latest.holding.isEmpty ? 0 : max(moveTotal, latest.holding.count)
                 updateCounts()
             }
+            if let manifest { await pickRoute(manifest) }
             if let notes = Diag.takePrevious() {
                 var request = URLRequest(url: base.appendingPathComponent("diag"))
                 request.httpMethod = "POST"
@@ -736,6 +764,13 @@ final class Uploader: ObservableObject {
         } catch let error as URLError where error.code == .cancelled {
             return // the view went away, which says nothing about the laptop
         } catch {
+            if usingHomeNetwork {
+                // Left home, or the laptop's address changed: go back to the paired route and ask again.
+                usingHomeNetwork = false
+                Diag.note("route: home network lost, back to the paired address")
+                await refresh()
+                return
+            }
             manifest = nil
             if !running { lastError = "Can't reach the laptop: \(error.localizedDescription)" }
         }
@@ -1074,7 +1109,8 @@ final class Uploader: ObservableObject {
         }
     }
 
-    private static let parallelSends = 3
+    /// Files in flight at once. Each one reads, fingerprints and then sends, so more of them keep the link busy.
+    private static let parallelSends = 5
 
     private func sendOne(_ resource: PHAssetResource, name: String, item: Media, base: URL) async throws {
         try Task.checkCancellation()
@@ -1119,6 +1155,7 @@ final class Uploader: ObservableObject {
     private var lastBytesPublish = Date.distantPast
 
     private func upload(_ resource: PHAssetResource, name: String, item: Media, base: URL) async throws {
+        let base = baseURL ?? base // follows a switch between home network and Tailscale mid-send
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
 
