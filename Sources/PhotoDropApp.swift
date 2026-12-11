@@ -235,6 +235,9 @@ private struct BackupTab: View {
                 TransferProgress(uploader: uploader)
                 LabeledContent("Time left", value: timeLeft)
                 SpeedRow(speed: uploader.speed)
+                if uploader.iCloudDownloads > 0 {
+                    LabeledContent("From iCloud", value: "Downloading \(uploader.iCloudDownloads) \(uploader.iCloudDownloads == 1 ? "file" : "files")")
+                }
                 Button("Stop", role: .destructive) { uploader.stop() }
             } else {
                 Button("Send everything not sent yet") {

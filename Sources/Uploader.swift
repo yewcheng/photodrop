@@ -1075,7 +1075,8 @@ final class Uploader: ObservableObject {
         // Photos are looked up only as they're about to be sent: thousands up front froze the app until iOS closed it.
         var items = plan.makeIterator()
         var queued: [(item: Media, resource: PHAssetResource, name: String)] = []
-        func nextJob() -> (item: Media, resource: PHAssetResource, name: String)? {
+        deferred = []
+        func nextLocal() -> (item: Media, resource: PHAssetResource, name: String)? {
             while queued.isEmpty, let item = items.next() {
                 // The total was counted from the saved library list; the photo may have changed since
                 // (deleted, edited, or a file already sent). Keep "X of Y" honest so it ends at Y of Y.
@@ -1095,16 +1096,30 @@ final class Uploader: ObservableObject {
             }
             return queued.isEmpty ? nil : queued.removeFirst()
         }
+        // Files already on the phone go first; ones stored only in iCloud wait until those are done,
+        // so slow iCloud downloads don't hold the whole send up.
+        func nextJob() -> (item: Media, resource: PHAssetResource, name: String, iCloud: Bool)? {
+            if let local = nextLocal() { return (local.item, local.resource, local.name, false) }
+            guard !deferred.isEmpty else { return nil }
+            let later = deferred.removeFirst()
+            return (later.item, later.resource, later.name, true)
+        }
         // Several files at once, so one being prepared or checksummed never leaves the link (and iOS's progress) idle.
         try await withThrowingTaskGroup(of: Void.self) { group in
             // Cool mode: one at a time, for less heat and battery at the cost of speed.
+            var inFlight = 0
             for _ in 0..<(UserDefaults.standard.bool(forKey: "coolMode") ? 1 : Self.parallelSends) {
                 guard let job = nextJob() else { break }
-                group.addTask { try await self.sendOne(job.resource, name: job.name, item: job.item, base: base) }
+                inFlight += 1
+                group.addTask { try await self.sendOne(job.resource, name: job.name, item: job.item, base: base, iCloud: job.iCloud) }
             }
-            while try await group.next() != nil {
-                guard let job = nextJob() else { continue }
-                group.addTask { try await self.sendOne(job.resource, name: job.name, item: job.item, base: base) }
+            while inFlight > 0, try await group.next() != nil {
+                inFlight -= 1
+                // A file found to be in iCloud goes back on the later list, so check again after each finishes.
+                while inFlight < (UserDefaults.standard.bool(forKey: "coolMode") ? 1 : Self.parallelSends), let job = nextJob() {
+                    inFlight += 1
+                    group.addTask { try await self.sendOne(job.resource, name: job.name, item: job.item, base: base, iCloud: job.iCloud) }
+                }
             }
         }
     }
@@ -1112,7 +1127,13 @@ final class Uploader: ObservableObject {
     /// Files in flight at once. Each one reads, fingerprints and then sends, so more of them keep the link busy.
     private static let parallelSends = 5
 
-    private func sendOne(_ resource: PHAssetResource, name: String, item: Media, base: URL) async throws {
+    /// Files found to be stored only in iCloud, sent after everything already on the phone.
+    private var deferred: [(item: Media, resource: PHAssetResource, name: String)] = []
+    /// iCloud downloads under way, shown next to the speed (which only counts bytes sent).
+    @Published private(set) var iCloudDownloads = 0
+    private struct StoredInICloud: Error {}
+
+    private func sendOne(_ resource: PHAssetResource, name: String, item: Media, base: URL, iCloud: Bool = true) async throws {
         try Task.checkCancellation()
         // Wi-Fi only: wait for Wi-Fi to come back rather than stopping the send.
         while UserDefaults.standard.bool(forKey: "wifiOnly"), !onWiFi {
@@ -1123,8 +1144,11 @@ final class Uploader: ObservableObject {
         do {
             try await Self.retrying("send \(resource.originalFilename)", forever: true,
                                     waiting: { [weak self] in self?.status = $0 }) {
-                try await self.upload(resource, name: name, item: item, base: base)
+                try await self.upload(resource, name: name, item: item, base: base, iCloud: iCloud)
             }
+        } catch is StoredInICloud {
+            deferred.append((item, resource, name))
+            return // not done yet: it comes round again once the files on the phone are sent
         } catch let error as StopRun {
             throw error
         } catch is CancellationError {
@@ -1154,23 +1178,29 @@ final class Uploader: ObservableObject {
     }
     private var lastBytesPublish = Date.distantPast
 
-    private func upload(_ resource: PHAssetResource, name: String, item: Media, base: URL) async throws {
+    private func upload(_ resource: PHAssetResource, name: String, item: Media, base: URL, iCloud: Bool = true) async throws {
         let base = baseURL ?? base // follows a switch between home network and Tailscale mid-send
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
 
         // writeData hands back the stored bytes untouched, and fetches from iCloud when needed.
         let options = PHAssetResourceRequestOptions()
-        options.isNetworkAccessAllowed = true
+        options.isNetworkAccessAllowed = iCloud // first pass: only what's already on the phone
         let label = resource.originalFilename
+        if iCloud { iCloudDownloads += 1 }
+        defer { if iCloud { iCloudDownloads -= 1 } }
         Diag.note("read \(label) \(Self.size(of: resource) ?? -1)")
         options.progressHandler = { fraction in
             Task { @MainActor in Uploader.shared.status = "Downloading \(label) from iCloud: \(Int(fraction * 100))%" }
         }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            PHAssetResourceManager.default().writeData(for: resource, toFile: file, options: options) { error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                PHAssetResourceManager.default().writeData(for: resource, toFile: file, options: options) { error in
+                    if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+                }
             }
+        } catch where !iCloud {
+            throw StoredInICloud() // tried again later, with iCloud downloads allowed
         }
 
         Diag.note("read done \(label)")
