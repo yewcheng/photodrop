@@ -424,8 +424,13 @@ final class Uploader: ObservableObject {
         return present
     }
 
-    func deleteFromPhone(ids: Set<String>) async {
-        guard baseURL != nil else { return }
+    /// Marked items the laptop couldn't confirm because it couldn't be reached; asked about again when it's back.
+    @Published private(set) var waitingDelete: Set<String> = []
+
+    /// Returns the items actually deleted, so the screen only unmarks those.
+    @discardableResult
+    func deleteFromPhone(ids: Set<String>) async -> Set<String> {
+        guard baseURL != nil else { return [] }
         // Searching the whole library happens off the main thread, so pressing Delete doesn't freeze.
         let all = media
         let items = await Task.detached(priority: .userInitiated) { all.filter { ids.contains($0.id) } }.value
@@ -435,6 +440,7 @@ final class Uploader: ObservableObject {
             let keys = items.flatMap { $0.keys.compactMap { $0 } }
             let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > Self.presentFor }) ?? true }
             Diag.note("delete: \(items.count) items, asking laptop about \(stale.count) keys")
+            var unreachable = false
             if !stale.isEmpty {
                 deleteMessage = "Checking the desktop still has \(stale.count == keys.count ? "them" : "\(stale.count) of them")…"
                 do {
@@ -446,31 +452,50 @@ final class Uploader: ObservableObject {
                 } catch {
                     // Couldn't ask: still delete those confirmed in the last 15 minutes, and say what was kept.
                     Diag.note("delete: check failed, \(error.localizedDescription)")
+                    unreachable = true
                 }
             }
             let present = Set(keys.filter { presentAt[$0] != nil })
             let safe = items.filter { $0.keys.allSatisfy { $0.map(present.contains) == true } }.map(\.id)
+            // Couldn't ask the laptop: keep the rest marked and bring the delete prompt up when it's back.
+            waitingDelete = unreachable ? Set(items.map(\.id)).subtracting(safe) : []
             guard !safe.isEmpty else {
-                deleteMessage = "Nothing deleted: the laptop couldn't confirm the desktop has them. Check the laptop is on and try again."
-                return
+                deleteMessage = unreachable
+                    ? "Waiting for the laptop. The delete prompt comes up by itself when it's back."
+                    : "Nothing deleted: the desktop doesn't have confirmed copies of these."
+                return []
             }
             Diag.note("delete: laptop confirmed \(safe.count), asking iOS")
             let assets = PHAsset.fetchAssets(withLocalIdentifiers: safe, options: nil)
             try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(assets) }
             Diag.note("delete: iOS finished")
             let kept = items.count - safe.count
-            deleteMessage = "Moved \(safe.count) to Recently Deleted." + (kept > 0 ? " Kept \(kept) not confirmed on the desktop." : "")
+            deleteMessage = "Moved \(safe.count) to Recently Deleted." + (kept > 0
+                ? (waitingDelete.isEmpty ? " Kept \(kept) not confirmed on the desktop." : " \(kept) more wait for the laptop and come up when it's back.")
+                : "")
             // Only drop what was deleted: re-reading the whole library here took minutes on a big one.
             let gone = Set(safe)
             media.removeAll { gone.contains($0.id) }
             updateCounts()
             let snapshot = media
             Task.detached(priority: .utility) { Self.saveCache(snapshot) }
+            return gone
         } catch let error as NSError where error.domain == PHPhotosErrorDomain && error.code == PHPhotosError.userCancelled.rawValue {
             deleteMessage = "Nothing deleted."
+            waitingDelete = []
         } catch {
             deleteMessage = "Nothing deleted: \(error.localizedDescription)"
         }
+        return []
+    }
+
+    /// Called when the laptop answers again: brings up the delete prompt for items that were waiting on it.
+    private func resumeWaitingDelete() {
+        guard !waitingDelete.isEmpty, UIApplication.shared.applicationState == .active else { return }
+        let ids = waitingDelete
+        waitingDelete = []
+        Diag.note("delete: laptop is back, asking about \(ids.count) waiting items")
+        Task { await deleteFromPhone(ids: ids) }
     }
 
     // MARK: Confirming older backups
@@ -784,6 +809,7 @@ final class Uploader: ObservableObject {
                 Task.detached(priority: .utility) { try? data.write(to: Self.manifestURL, options: .atomic) }
             }
             if let manifest { await pickRoute(manifest) }
+            resumeWaitingDelete()
             if let notes = Diag.takePrevious() {
                 var request = URLRequest(url: base.appendingPathComponent("diag"))
                 request.httpMethod = "POST"

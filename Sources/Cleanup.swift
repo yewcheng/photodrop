@@ -1058,7 +1058,17 @@ struct PickView: View {
 
     var body: some View {
         scroller
-        .onChange(of: chosen) { _ in if uploader.deleteMessage != nil { uploader.deleteMessage = nil } }
+        .onChange(of: chosen) { _ in
+            if uploader.deleteMessage != nil, uploader.waitingDelete.isEmpty { uploader.deleteMessage = nil }
+        }
+        .onChange(of: uploader.media.count) { _ in
+            // A delete that ran by itself once the laptop was back: unmark what's gone.
+            guard !chosen.isEmpty else { return }
+            let marked = Array(chosen)
+            var still = Set<String>()
+            PHAsset.fetchAssets(withLocalIdentifiers: marked, options: nil).enumerateObjects { asset, _, _ in still.insert(asset.localIdentifier) }
+            if still.count != chosen.count { chosen = still }
+        }
         .task(id: chosen) {
             // Check the marked photos with the laptop while you look, so Delete is quick.
             try? await Task.sleep(nanoseconds: 1_500_000_000) // once you've paused, not between taps
@@ -1091,9 +1101,9 @@ struct PickView: View {
             Button("Delete \(chosen.count)", role: .destructive) {
                 let ids = chosen
                 Task {
-                    await uploader.deleteFromPhone(ids: ids)
+                    let gone = await uploader.deleteFromPhone(ids: ids)
                     Cleanup.shared.prune(onPhone: Set(uploader.media.map(\.id)))
-                    chosen.subtract(ids)
+                    chosen.subtract(gone) // anything not deleted (laptop away, cancelled) stays marked
                 }
             }
         } message: {
