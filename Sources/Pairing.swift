@@ -136,9 +136,14 @@ final class CertPin: NSObject, URLSessionDelegate, @unchecked Sendable {
         if pairing {
             expected = fixed
         } else {
-            guard challenge.protectionSpace.host == UserDefaults.standard.string(forKey: "pinnedHost"),
-                  let pin = Pairing.pinnedCert else { return (.performDefaultHandling, nil) }
-            expected = pin
+            let host = challenge.protectionSpace.host
+            if host == UserDefaults.standard.string(forKey: "pinnedHost"), let pin = Pairing.pinnedCert {
+                expected = pin
+            } else if host == UserDefaults.standard.string(forKey: "lanHost"), let pin = UserDefaults.standard.string(forKey: "lanCert") {
+                expected = pin // the home-network address, with the certificate the laptop gave over the trusted link
+            } else {
+                return (.performDefaultHandling, nil)
+            }
         }
         guard let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first else {
             return (.cancelAuthenticationChallenge, nil)

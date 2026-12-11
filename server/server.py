@@ -16,6 +16,7 @@ import html
 import secrets
 import socket
 import subprocess
+import json
 import logging
 import os
 import re
@@ -276,6 +277,33 @@ def wifi_name() -> str:
         return "not on Wi-Fi (cable or unknown)"
 
 
+_route_cache: dict[str, tuple[float, str]] = {}
+
+
+def tailscale_route(client_ip: str) -> str:
+    """How Tailscale reaches the phone: "direct", "relay <region>", or "home network" when Tailscale isn't used.
+    Asked at most every 30 seconds, since the phone checks in every 20."""
+    if not client_ip.startswith("100.") and not client_ip.startswith("fd7a:"):
+        return "home network"
+    cached = _route_cache.get(client_ip)
+    if cached and time.time() - cached[0] < 30:
+        return cached[1]
+    route = "unknown"
+    for exe in ("tailscale", r"C:\Program Files\Tailscale\tailscale.exe"):
+        try:
+            out = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=5,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            peers = json.loads(out).get("Peer", {}).values()
+            peer = next((p for p in peers if client_ip in (p.get("TailscaleIPs") or [])), None)
+            if peer:
+                route = "direct" if peer.get("CurAddr") else f"relay {peer.get('Relay') or ''}".strip()
+            break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    _route_cache[client_ip] = (time.time(), route)
+    return route
+
+
 def ago(t: float) -> str:
     seconds = time.time() - t
     if seconds < 60:
@@ -452,6 +480,11 @@ def manifest(request: Request) -> dict:
         "holding_bytes": sum(f["size"] for f in waiting),
         "move_error": next((f["error"] for f in waiting if f["error"]), None),
         "laptop_free_bytes": shutil.disk_usage(ROOT).free,
+        "route": tailscale_route(request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+                                 or (request.client.host if request.client else "")),
+        # The home-network address and its certificate, so a paired phone on the same Wi-Fi can skip Tailscale.
+        "lan": f"https://{lan_ip()}:{LAN_PORT}",
+        "lan_cert": ensure_cert(),
     }
 
 
@@ -594,11 +627,22 @@ async def put_file(request: Request, name: str, month: str, sha256: str, mtime: 
     digest = hashlib.sha256()
     size = 0
     try:
+        # Writing and hashing run in a thread, 4 MB at a time: in the event loop they made the phone's
+        # parallel sends (and every other request) take turns, which capped the speed.
+        def take(f, data: bytes) -> None:
+            f.write(data)
+            digest.update(data)
+
         with part.open("wb") as f:
+            pending = bytearray()
             async for chunk in request.stream():
-                f.write(chunk)
-                digest.update(chunk)
+                pending += chunk
                 size += len(chunk)
+                if len(pending) >= 4 << 20:
+                    await asyncio.to_thread(take, f, bytes(pending))
+                    pending.clear()
+            if pending:
+                await asyncio.to_thread(take, f, bytes(pending))
         if digest.hexdigest() != sha256.lower():
             raise HTTPException(422, "checksum mismatch")
         key = file_key(name, size)
