@@ -103,10 +103,16 @@ enum Diag {
 
     /// Earlier runs and this one, oldest first, for showing on the phone.
     static func recent() -> String {
-        lock.lock(); defer { lock.unlock() }
-        let history = (try? Data(contentsOf: historyURL)) ?? Data()
-        let current = (try? Data(contentsOf: url)) ?? Data()
-        return String(decoding: history + current, as: UTF8.self)
+        // No lock, and only the last part of each file: reading is safe while lines are added, and a
+        // long night of retries can make this run's file big. Waiting on the lock could hang the screen.
+        func tail(_ file: URL, _ limit: UInt64) -> Data {
+            guard let handle = try? FileHandle(forReadingFrom: file) else { return Data() }
+            defer { try? handle.close() }
+            let size = (try? handle.seekToEnd()) ?? 0
+            try? handle.seek(toOffset: size > limit ? size - limit : 0)
+            return (try? handle.readToEnd()) ?? Data()
+        }
+        return String(decoding: tail(historyURL, 400_000) + tail(url, 600_000), as: UTF8.self)
     }
 
     /// This run's notes the laptop hasn't had yet, marked as sent; nil if there are none.
