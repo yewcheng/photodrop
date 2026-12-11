@@ -17,6 +17,14 @@ final class BackgroundJob {
     private static let total: Int64 = 10_000
     private(set) var ended = false
 
+    /// Out of the app, while a send runs, clean-up jobs wait: iOS kills a background app that uses too much
+    /// processor time (an "iOS report: cpu limit" line), and that stopped the send too. In the app, all run together.
+    static func giveWayToSending() async {
+        while Uploader.shared.running, UIApplication.shared.applicationState != .active, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+    }
+
     /// `onEnd` runs if iOS ends the run early; the job should then stop and keep its place.
     init(title: String, onEnd: @escaping () -> Void) {
         self.title = title

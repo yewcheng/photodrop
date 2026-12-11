@@ -155,6 +155,7 @@ final class TopicSorter: ObservableObject {
             Diag.note("topics: sorting \(ids.count) screenshots")
             var failed = 0
             for (index, id) in ids.enumerated() {
+                await BackgroundJob.giveWayToSending()
                 if job.ended {
                     status = "Paused at \(index) of \(ids.count). Tap Sort to carry on."
                     save()
