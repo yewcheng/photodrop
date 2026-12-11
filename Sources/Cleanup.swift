@@ -942,6 +942,12 @@ struct PickView: View {
         .padding(.horizontal)
     }
 
+    /// The tapped photo's own set, so the viewer's count means something; elsewhere, the photos around it.
+    private func viewerIds(_ id: String) -> [String] {
+        if grouped, let set = shown.first(where: { $0.contains(id) }), set.count > 1 { return set }
+        return MediaViewer.around(id, in: shown.flatMap { $0 })
+    }
+
     private func toggleKept(_ group: [String], kept: Bool) {
         if kept { cleanup.reviewAgain(group) } else { chosen.subtract(group); cleanup.keepTogether(group) }
     }
@@ -1078,7 +1084,8 @@ struct PickView: View {
             duplicates = await Task.detached(priority: .userInitiated) { Self.findDuplicates(groups, sizes: sizes) }.value
         }
         .fullScreenCover(item: $viewing) { start in
-            MediaViewer(ids: MediaViewer.around(start.id, in: shown.flatMap { $0 }), current: start.id, chosen: $chosen)
+            MediaViewer(ids: viewerIds(start.id), current: start.id, chosen: $chosen,
+                        inSet: grouped && shown.contains { $0.count > 1 && $0.contains(start.id) })
         }
         .confirmationDialog("Delete \(chosen.count) items from this phone?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Delete \(chosen.count)", role: .destructive) {
@@ -1121,6 +1128,7 @@ private struct MediaViewer: View {
     let ids: [String]
     @State var current: String
     @Binding var chosen: Set<String>
+    var inSet = false
     @Environment(\.dismiss) private var dismiss
 
     /// A page for every photo in a long list (thousands) made opening slow, so only those near the tapped one.
@@ -1139,7 +1147,7 @@ private struct MediaViewer: View {
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .background(Color.black)
-            .navigationTitle("\((ids.firstIndex(of: current) ?? 0) + 1) of \(ids.count)")
+            .navigationTitle("\((ids.firstIndex(of: current) ?? 0) + 1) of \(ids.count)" + (inSet ? " in this set" : ""))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
@@ -1175,24 +1183,7 @@ private struct FullMedia: View {
     @State private var image: UIImage?
     @State private var player: AVPlayer?
 
-    init(id: String) {
-        self.id = id
-        // The grid's thumbnail is already on hand, so show it at once while the full picture loads.
-        _image = State(initialValue: Self.quick(id))
-    }
-
-    private static func quick(_ id: String) -> UIImage? {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject, asset.mediaType == .image else { return nil }
-        let options = PHImageRequestOptions()
-        options.isSynchronous = true
-        options.deliveryMode = .fastFormat
-        options.isNetworkAccessAllowed = false
-        var result: UIImage?
-        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 300, height: 300), contentMode: .aspectFit, options: options) { image, _ in
-            result = image
-        }
-        return result
-    }
+    // Nothing is loaded in init: every page's init ran again on each swipe, which made swiping go frame by frame.
 
     var body: some View {
         ZStack {
@@ -1206,7 +1197,10 @@ private struct FullMedia: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: id) {
-            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return }
+            let id = id
+            guard let asset = await Task.detached(priority: .userInitiated) {
+                PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+            }.value else { return }
             if asset.mediaType == .video {
                 let options = PHVideoRequestOptions()
                 options.isNetworkAccessAllowed = true
@@ -1220,7 +1214,12 @@ private struct FullMedia: View {
                 options.isNetworkAccessAllowed = true
                 let side = UIScreen.main.bounds.height * UIScreen.main.scale
                 PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: side, height: side), contentMode: .aspectFit, options: options) { result, _ in
-                    if let result { image = result }
+                    guard let result else { return }
+                    // Decode off the main thread, so the picture doesn't hold up the swipe.
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let ready = result.preparingForDisplay() ?? result
+                        DispatchQueue.main.async { image = ready }
+                    }
                 }
             }
         }
