@@ -325,11 +325,10 @@ final class Cleanup: ObservableObject {
         #endif
         // Before iOS 26, about 30 seconds after leaving the app; the run then pauses and "Look again" carries on.
         grace = UIApplication.shared.beginBackgroundTask {
-            Task { @MainActor in
-                let cleanup = Cleanup.shared
-                if cleanup.continued == nil { cleanup.task?.cancel() }
-                if cleanup.grace != .invalid { UIApplication.shared.endBackgroundTask(cleanup.grace); cleanup.grace = .invalid }
-            }
+            // Handed back at once, not from a task: late, iOS kills the app.
+            let cleanup = Cleanup.shared
+            if cleanup.grace != .invalid { UIApplication.shared.endBackgroundTask(cleanup.grace); cleanup.grace = .invalid }
+            if cleanup.continued == nil { cleanup.task?.cancel() }
         }
     }
 

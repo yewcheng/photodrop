@@ -1,6 +1,25 @@
 import BackgroundTasks
 import UIKit
 
+/// A little time from iOS when the app is left, always handed back when it runs out: not handing it back
+/// in time is one of the reasons iOS kills an app (and it did, right after "grace expired" lines).
+@MainActor
+final class Grace {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    /// `onExpire` runs when the time is up, just before it's handed back.
+    init(_ name: String, onExpire: (() -> Void)? = nil) {
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [self] in
+            onExpire?()
+            end()
+        }
+    }
+
+    func end() {
+        if id != .invalid { UIApplication.shared.endBackgroundTask(id); id = .invalid }
+    }
+}
+
 /// Lets a long clean-up job (sorting or reading screenshots) carry on after the app is left,
 /// with progress on the Lock Screen and Dynamic Island, the same way the clutter check does.
 /// iOS ends a run whose progress stops moving, so it moves a little every few seconds.
@@ -75,11 +94,10 @@ final class BackgroundJob {
         #endif
         // Before iOS 26, about 30 seconds after leaving the app; the job then pauses and carries on next time.
         grace = UIApplication.shared.beginBackgroundTask { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                if self.continued == nil { self.end("time ran out") }
-                if self.grace != .invalid { UIApplication.shared.endBackgroundTask(self.grace); self.grace = .invalid }
-            }
+            guard let self else { return }
+            // Handed back at once: handing it back later, from a task, can miss iOS's deadline, and iOS then kills the app.
+            if self.grace != .invalid { UIApplication.shared.endBackgroundTask(self.grace); self.grace = .invalid }
+            if self.continued == nil { self.end("time ran out") }
         }
     }
 
