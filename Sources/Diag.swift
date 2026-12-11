@@ -230,6 +230,7 @@ enum ProblemLog {
 /// Settings > Diagnostics: the app's own notes, readable and shareable from the phone.
 struct DiagnosticsView: View {
     @State private var text = ""
+    @State private var loaded = false
     @State private var show: Show = .problems
     @State private var copied: Int?
 
@@ -266,7 +267,12 @@ struct DiagnosticsView: View {
             }
             ProblemLogSettings()
             Section {
-                if shown.isEmpty { Text(show == .problems ? "No problems logged." : "Nothing logged yet.").foregroundStyle(.secondary) }
+                if !loaded {
+                    HStack { ProgressView(); Text("Reading the log…").foregroundStyle(.secondary) }
+                } else if shown.isEmpty {
+                    Text(lines.isEmpty ? "The log is empty: this phone has no saved lines from earlier runs." : show == .problems ? "No problems logged." : "Nothing of this kind logged.")
+                        .foregroundStyle(.secondary)
+                }
                 ForEach(Array(shown.enumerated()), id: \.offset) { index, line in
                     Button {
                         UIPasteboard.general.string = String(line)
@@ -288,7 +294,7 @@ struct DiagnosticsView: View {
             }
         }
         .navigationTitle("Diagnostics")
-        .task { text = await Task.detached(priority: .userInitiated) { Diag.recent() }.value }
+        .task { text = await Task.detached(priority: .userInitiated) { Diag.recent() }.value; loaded = true }
         .refreshable { text = await Task.detached(priority: .userInitiated) { Diag.recent() }.value }
     }
 }
