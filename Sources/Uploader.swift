@@ -903,8 +903,8 @@ final class Uploader: ObservableObject {
         sendingDiag = true
         defer { sendingDiag = false }
         // A little time to send even when the problem happened in the background.
-        let grace = UIApplication.shared.beginBackgroundTask(withName: "diag") {}
-        defer { if grace != .invalid { UIApplication.shared.endBackgroundTask(grace) } }
+        let grace = Grace("diag") // handed back when it runs out, even if the laptop never answers
+        defer { grace.end() }
         var request = URLRequest(url: base.appendingPathComponent("diag"))
         request.httpMethod = "POST"
         request.timeoutInterval = 15
@@ -1077,16 +1077,12 @@ final class Uploader: ObservableObject {
         }
         #endif
         // Fallback before iOS 26: iOS allows about 30 seconds after leaving the app, then suspends it; this asks for that time.
-        var grace = UIBackgroundTaskIdentifier.invalid
-        grace = UIApplication.shared.beginBackgroundTask {
+        let grace = Grace("send") {
             Diag.note("grace expired")
-            Task { @MainActor in
-                // With iOS 26's background send running, this short grace ending must not stop it.
-                if Uploader.shared.continuedTask == nil {
-                    Uploader.shared.interruptedIds = ids
-                    Uploader.shared.task?.cancel()
-                }
-                UIApplication.shared.endBackgroundTask(grace)
+            // With iOS 26's background send running, this short grace ending must not stop it.
+            if Uploader.shared.continuedTask == nil {
+                Uploader.shared.interruptedIds = ids
+                Uploader.shared.task?.cancel()
             }
         }
         let limit = UserDefaults.standard.integer(forKey: "batchLimit")
@@ -1129,7 +1125,7 @@ final class Uploader: ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = false
             finishContinued(success: interruptedIds == nil)
             await refresh()
-            UIApplication.shared.endBackgroundTask(grace)
+            grace.end()
         }
     }
 

@@ -286,8 +286,8 @@ enum ProblemLog {
         let unsent = Diag.takeUnsent(for: "relay")
         let notes = everything ? Data(Diag.recent().utf8) : unsent?.data
         guard let notes, !notes.isEmpty else { return }
-        let grace = await UIApplication.shared.beginBackgroundTask(withName: "problem-log") {}
-        defer { if grace != .invalid { Task { @MainActor in UIApplication.shared.endBackgroundTask(grace) } } }
+        let grace = await Grace("problem-log") // handed back when it runs out, even if the relay never answers
+        defer { Task { @MainActor in grace.end() } }
         let system = await UIDevice.current.systemVersion
         var request = URLRequest(url: relay)
         request.httpMethod = "POST"
