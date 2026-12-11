@@ -606,14 +606,19 @@ final class Uploader: ObservableObject {
             var batchBytes: Int64 = 0
             do {
                 Diag.note("confirm: start \(items.count) items")
-                // Four items at a time, so one slow or stuck photo doesn't hold up the rest.
-                for chunkStart in stride(from: 0, to: items.count, by: 4) {
+                // Four items at a time in the app, so one slow photo doesn't hold up the rest; one at a time
+                // out of the app, where fingerprinting several at once got PhotoDrop stopped by iOS (cpu limit).
+                var chunkStart = 0
+                while chunkStart < items.count {
+                    await BackgroundJob.giveWayToSending()
                     try Task.checkCancellation()
-                    if chunkStart % 100 == 0 { Diag.note("confirm: item \(chunkStart), \(confirmed) confirmed") }
+                    let width = UIApplication.shared.applicationState == .active ? 4 : 1
+                    defer { chunkStart += width }
+                    if chunkStart % 100 < width { Diag.note("confirm: item \(chunkStart), \(confirmed) confirmed") }
                     confirmStatus = "Checking \(chunkStart + 1) of \(items.count) · \(confirmed) confirmed" + (earlier > 0 ? " · \(earlier) checked before" : "")
                     job.update(chunkStart, of: items.count, "\(chunkStart + 1) of \(items.count) · \(confirmed) confirmed")
                     var jobs: [(key: String, resource: PHAssetResource)] = []
-                    for item in items[chunkStart..<min(chunkStart + 4, items.count)] {
+                    for item in items[chunkStart..<min(chunkStart + width, items.count)] {
                         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil).firstObject else { continue }
                         let resources = PHAssetResource.assetResources(for: asset).filter { Self.wanted.contains($0.type) }
                         for resource in resources {
