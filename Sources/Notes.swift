@@ -219,6 +219,7 @@ final class NotesStore: ObservableObject {
                     job.update(finished + batch.count, of: ids.count, "Waiting for sending to finish")
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
+                await BackgroundJob.giveWayToSending()
                 if job.ended || Task.isCancelled {
                     lastError = "Paused. Tap Read new screenshots to carry on."
                     break

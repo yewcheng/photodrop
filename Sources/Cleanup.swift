@@ -255,6 +255,7 @@ final class Cleanup: ObservableObject {
             var reasons: [String: String] = [:]
             var sinceSave = 0
             for (index, run) in found.runs.enumerated() {
+                await BackgroundJob.giveWayToSending()
                 if let reason = pauseReason() {
                     status = reason
                     Diag.note("clutter: paused comparing at \(index) of \(found.runs.count): \(reason)")

@@ -1158,22 +1158,36 @@ final class Uploader: ObservableObject {
         var items = plan.makeIterator()
         var queued: [(item: Media, resource: PHAssetResource, name: String)] = []
         deferred = []
-        func nextLocal() async -> (item: Media, resource: PHAssetResource, name: String)? {
-            while queued.isEmpty, let item = items.next() {
-                // The total was counted from the saved library list; the photo may have changed since
-                // (deleted, edited, or a file already sent). Keep "X of Y" honest so it ends at Y of Y.
-                let expected = item.keys.filter { !isKnown($0) }.count
-                // Looked up off the main thread: with thousands of iCloud-only photos skipped in a row on the
-                // first pass, doing this on the main thread froze the app until iOS's watchdog killed it.
-                let id = item.id
-                let files: [(resource: PHAssetResource, name: String, key: String?)]? = await Task.detached(priority: .utility) {
-                    guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
+        typealias FileInfo = (resource: PHAssetResource, name: String, key: String?)
+        var looked: [(item: Media, files: [FileInfo]?)] = []
+        // Photos are looked up 100 at a time, off the main thread: one at a time cost a lot of processor time
+        // over thousands of iCloud-only photos, and iOS kills a background app that uses too much (cpu limit).
+        func refill() async {
+            var chunk: [Media] = []
+            while chunk.count < 100, let item = items.next() { chunk.append(item) }
+            guard !chunk.isEmpty else { return }
+            let ids = chunk.map(\.id)
+            let byId: [String: [FileInfo]] = await Task.detached(priority: .utility) {
+                var out: [String: [FileInfo]] = [:]
+                PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in
                     let resources = PHAssetResource.assetResources(for: asset).filter { Uploader.wanted.contains($0.type) }
-                    return resources.map { resource in
+                    out[asset.localIdentifier] = resources.map { resource in
                         let name = Uploader.remoteName(resource, in: resources)
                         return (resource, name, Uploader.key(name, Uploader.size(of: resource)))
                     }
-                }.value
+                }
+                return out
+            }.value
+            looked = chunk.map { ($0, byId[$0.id]) }
+        }
+        func nextLocal() async -> (item: Media, resource: PHAssetResource, name: String)? {
+            while queued.isEmpty {
+                if looked.isEmpty { await refill() }
+                guard !looked.isEmpty else { break }
+                let (item, files) = looked.removeFirst()
+                // The total was counted from the saved library list; the photo may have changed since
+                // (deleted, edited, or a file already sent). Keep "X of Y" honest so it ends at Y of Y.
+                let expected = item.keys.filter { !isKnown($0) }.count
                 guard let files else {
                     batchDone += expected
                     continue
@@ -1201,7 +1215,7 @@ final class Uploader: ObservableObject {
         try await withThrowingTaskGroup(of: Void.self) { group in
             // Cool mode: one at a time, for less heat and battery at the cost of speed.
             var inFlight = 0
-            for _ in 0..<(UserDefaults.standard.bool(forKey: "coolMode") ? 1 : Self.parallelSends) {
+            for _ in 0..<sendWidth {
                 guard let job = await nextJob() else { break }
                 inFlight += 1
                 group.addTask { try await self.sendOne(job.resource, name: job.name, item: job.item, base: base, iCloud: job.iCloud) }
@@ -1209,7 +1223,7 @@ final class Uploader: ObservableObject {
             while inFlight > 0, try await group.next() != nil {
                 inFlight -= 1
                 // A file found to be in iCloud goes back on the later list, so check again after each finishes.
-                while inFlight < (UserDefaults.standard.bool(forKey: "coolMode") ? 1 : Self.parallelSends), let job = await nextJob() {
+                while inFlight < sendWidth, let job = await nextJob() {
                     inFlight += 1
                     group.addTask { try await self.sendOne(job.resource, name: job.name, item: job.item, base: base, iCloud: job.iCloud) }
                 }
@@ -1219,6 +1233,12 @@ final class Uploader: ObservableObject {
 
     /// Files in flight at once. Each one reads, fingerprints and then sends, so more of them keep the link busy.
     private static let parallelSends = 5
+
+    /// Files in flight right now: fewer once the app is left, where iOS kills an app that uses too much processor time.
+    private var sendWidth: Int {
+        if UserDefaults.standard.bool(forKey: "coolMode") { return 1 }
+        return UIApplication.shared.applicationState == .active ? Self.parallelSends : 2
+    }
 
     /// Files found to be stored only in iCloud, sent after everything already on the phone.
     private var deferred: [(item: Media, resource: PHAssetResource, name: String)] = []
