@@ -9,6 +9,7 @@ Tailscale-User-Login header that authenticates the caller; and run.py's HTTPS
 listener on the home network, where a phone paired by QR code sends its token.
 """
 
+import asyncio
 import hashlib
 import hmac
 import html
@@ -459,19 +460,24 @@ async def still_there(request: Request) -> list[str]:
     """Which of these keys are verified and on the desktop right now. The phone asks before deleting."""
     check_user(request)
     keys = await request.json()
-    with db() as conn:
-        rows = [
-            conn.execute("SELECT key, size, dest_path FROM files WHERE key=? AND state='verified'", (k,)).fetchone()
-            for k in keys
-        ]
-    present = []
-    for row in rows:
-        try:
-            if row and os.path.getsize(row["dest_path"]) == row["size"]:
-                present.append(row["key"])
-        except OSError:
-            pass
-    return present
+
+    def look() -> list[str]:
+        with db() as conn:
+            rows = [
+                conn.execute("SELECT key, size, dest_path FROM files WHERE key=? AND state='verified'", (k,)).fetchone()
+                for k in keys
+            ]
+        present = []
+        for row in rows:
+            try:
+                if row and os.path.getsize(row["dest_path"]) == row["size"]:
+                    present.append(row["key"])
+            except OSError:
+                pass
+        return present
+
+    # In a thread: checking files on a slow or asleep desktop share used to hold up every other request, sends included.
+    return await asyncio.to_thread(look)
 
 
 @app.post("/confirm-archive")
