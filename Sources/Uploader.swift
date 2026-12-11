@@ -1232,12 +1232,16 @@ final class Uploader: ObservableObject {
     }
 
     /// Files in flight at once. Each one reads, fingerprints and then sends, so more of them keep the link busy.
-    private static let parallelSends = 5
+    private static let parallelSends = 3
+    /// Files this big are copied out of Photos and fingerprinted one at a time: several multi-GB videos at once
+    /// filled 5 GB of the phone's temporary space and kept the processor busy enough for iOS to stop the app.
+    private static let bigFile: Int64 = 300_000_000
+    private var bigInFlight = 0
 
     /// Files in flight right now: fewer once the app is left, where iOS kills an app that uses too much processor time.
     private var sendWidth: Int {
         if UserDefaults.standard.bool(forKey: "coolMode") { return 1 }
-        return UIApplication.shared.applicationState == .active ? Self.parallelSends : 2
+        return UIApplication.shared.applicationState == .active ? Self.parallelSends : 1
     }
 
     /// Files found to be stored only in iCloud, sent after everything already on the phone.
@@ -1255,6 +1259,12 @@ final class Uploader: ObservableObject {
         }
         // Not on the quick first pass: thousands of iCloud-only photos skipped in a row redrew the screen for each one.
         if iCloud { status = "Preparing \(resource.originalFilename)" }
+        let big = (Self.size(of: resource) ?? 0) > Self.bigFile
+        if big {
+            while bigInFlight > 0 { try await Task.sleep(nanoseconds: 1_000_000_000) }
+            bigInFlight += 1
+        }
+        defer { if big { bigInFlight -= 1 } }
         do {
             try await Self.retrying("send \(resource.originalFilename)", forever: true,
                                     waiting: { [weak self] in self?.status = $0 }) {
