@@ -21,6 +21,7 @@ final class BackgroundJob {
     init(title: String, onEnd: @escaping () -> Void) {
         self.title = title
         self.onEnd = onEnd
+        Diag.busy(title, true)
         begin()
         heartbeat = Task { [weak self] in
             while !Task.isCancelled {
@@ -37,6 +38,7 @@ final class BackgroundJob {
     }
 
     func finish() {
+        Diag.busy(title, false)
         heartbeat?.cancel()
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask {
@@ -88,6 +90,7 @@ final class BackgroundJob {
     private func end(_ why: String) {
         guard !ended else { return }
         ended = true
+        Diag.busy(title, false)
         Diag.note("\(title): \(why)")
         onEnd()
     }

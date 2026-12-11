@@ -891,17 +891,30 @@ final class Uploader: ObservableObject {
 
     func handleBackground(_ background: BGProcessingTask) async {
         Self.scheduleBackground()
-        background.expirationHandler = { Task { @MainActor in Uploader.shared.task?.cancel() } }
+        Diag.busy("background run", true)
+        Diag.note("background: run started by iOS")
+        background.expirationHandler = {
+            Diag.note("background: iOS expired the run")
+            Task { @MainActor in Uploader.shared.task?.cancel() }
+        }
         await loadLibrary()
         await refresh()
-        if autoBlockers.isEmpty, !running {
+        if !autoBlockers.isEmpty {
+            Diag.note("background: nothing sent, waiting for \(autoBlockers.joined(separator: ", "))")
+        } else if running {
+            Diag.note("background: a send was already running")
+        } else {
             let ids = autoQueue
+            Diag.note("background: \(ids.count) to send")
             if !ids.isEmpty {
                 start(ids: ids)
                 stoppedByUser = false
                 await task?.value
             }
         }
+        Diag.note("background: run done")
+        Diag.busy("background run", false)
+        await sendDiag()
         background.setTaskCompleted(success: true)
     }
 
@@ -932,6 +945,7 @@ final class Uploader: ObservableObject {
         running = true
         // Remembered across launches: if the app is closed mid-send (an update, iOS, a crash), it carries on when reopened.
         UserDefaults.standard.set(true, forKey: "sendOpen")
+        Diag.busy("sending", true)
         Diag.note("start \(ids.count) items resume=\(resume) cool=\(UserDefaults.standard.bool(forKey: "coolMode"))")
         lastError = nil
         status = "Getting ready…"
@@ -1008,6 +1022,7 @@ final class Uploader: ObservableObject {
             updateCounts()
             selected.subtract(media.filter { state(of: $0) != .pending }.map(\.id))
             running = false
+            Diag.busy("sending", false)
             freshIds = []
             UIApplication.shared.isIdleTimerDisabled = false
             finishContinued(success: interruptedIds == nil)

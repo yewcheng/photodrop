@@ -1,4 +1,6 @@
 import Foundation
+import MetricKit
+import os
 
 /// Step-by-step notes for a run that ends with no crash report: written as they happen,
 /// sent to the laptop on the next launch (phone-diag.log there).
@@ -9,6 +11,9 @@ enum Diag {
     private static let historyURL = url.deletingLastPathComponent().appendingPathComponent("diag-history.log")
     private static let historyLimit = 400_000
     private static let lock = NSLock()
+    /// What the app is in the middle of; still there at the next launch means the app was killed mid-work.
+    private static let busyURL = url.deletingLastPathComponent().appendingPathComponent("diag-busy.txt")
+    private static var busyNow: [String: Date] = [:]
 
     /// Call once at launch: keeps the last run's notes for sending and catches Objective-C exceptions.
     static func start() {
@@ -18,12 +23,22 @@ enum Diag {
             if history.count > historyLimit { history = history.suffix(historyLimit) } // oldest runs go first
             try? history.write(to: historyURL, options: .atomic)
         }
+        let lastRun = (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let wasBusy = (try? String(contentsOf: busyURL, encoding: .utf8)) ?? ""
+        try? FileManager.default.removeItem(at: busyURL)
         try? FileManager.default.removeItem(at: previousURL)
         try? FileManager.default.moveItem(at: url, to: previousURL)
         NSSetUncaughtExceptionHandler { exception in
             Diag.note("EXCEPTION \(exception.name.rawValue): \(exception.reason ?? "")\n" + exception.callStackSymbols.prefix(25).joined(separator: "\n"))
         }
         note("launch \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "?")")
+        if !wasBusy.isEmpty {
+            // No line can be written when iOS kills a suspended or background app (memory, time, watchdog),
+            // so the kill shows up here instead, with the last lines before it.
+            let tail = lastRun.split(separator: "\n").suffix(15).joined(separator: "\n    ")
+            note("previous run ended unfinished (killed by iOS, or swiped away) while: \(wasBusy.split(separator: "\n").joined(separator: ", ")). Last lines:\n    \(tail)")
+        }
+        MetricKitLog.shared.start()
         noteStorage()
     }
 
@@ -45,7 +60,7 @@ enum Diag {
     /// How much of this run's notes each place (laptop, GitHub) already has.
     private static var sentOffset: [String: UInt64] = [:]
     /// Words that mean something went wrong; their lines are sent to the laptop straight away.
-    private static let issueWords = ["ended", "failed", "refused", "paused", "EXCEPTION", "error", "Can't", "could not", "time ran out"]
+    private static let issueWords = ["ended", "failed", "expired", "killed", "refused", "paused", "EXCEPTION", "error", "Can't", "could not", "time ran out"]
 
     /// Local date and time, so lines can be read and sorted without working out the time zone.
     private static let stamp: DateFormatter = {
@@ -56,8 +71,17 @@ enum Diag {
     }()
 
     /// Words that mark a line as a problem, for Settings > Diagnostics.
-    static let problemWords = ["ended", "failed", "fail ", "refused", "paused", "Paused", "EXCEPTION", "error", "Can't", "could not",
+    static let problemWords = ["ended", "failed", "fail ", "expired", "killed", "refused", "paused", "Paused", "EXCEPTION", "error", "Can't", "could not",
                                "time ran out", "Stopped", "trying again", "Lost"]
+
+    /// Marks work as started (`true`) or finished (`false`), kept on disk so a kill is noticed next launch.
+    static func busy(_ what: String, _ on: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        if on { busyNow[what] = Date() } else { busyNow[what] = nil }
+        if busyNow.isEmpty { try? FileManager.default.removeItem(at: busyURL); return }
+        let text = busyNow.map { "\($0.key) since \(stamp.string(from: $0.value))" }.sorted().joined(separator: "\n")
+        try? Data(text.utf8).write(to: busyURL, options: .atomic)
+    }
 
     static func note(_ text: String) {
         defer {
@@ -66,7 +90,7 @@ enum Diag {
                 Task { await ProblemLog.send() }
             }
         }
-        let line = Data("\(stamp.string(from: Date())) \(text)\n".utf8)
+        let line = Data("\(stamp.string(from: Date())) [\(os_proc_available_memory() >> 20)MB free] \(text)\n".utf8)
         lock.lock(); defer { lock.unlock() }
         if let handle = try? FileHandle(forWritingTo: url) {
             _ = try? handle.seekToEnd()
@@ -107,6 +131,51 @@ enum Diag {
 }
 
 import SwiftUI
+
+/// iOS's own reports of crashes, hangs and kills (including in the background), delivered at a later launch.
+final class MetricKitLog: NSObject, MXMetricManagerSubscriber {
+    static let shared = MetricKitLog()
+    private var started = false
+
+    func start() {
+        guard !started else { return }
+        started = true
+        MXMetricManager.shared.add(self)
+    }
+
+    func didReceive(_ payloads: [MXMetricPayload]) {
+        for payload in payloads {
+            guard let bg = payload.applicationExitMetrics?.backgroundExitData else { continue }
+            let kinds: [(String, Int)] = [
+                ("memory", bg.cumulativeMemoryResourceLimitExitCount), ("memory pressure", bg.cumulativeMemoryPressureExitCount),
+                ("cpu", bg.cumulativeCPUResourceLimitExitCount), ("watchdog", bg.cumulativeAppWatchdogExitCount),
+                ("background time", bg.cumulativeBackgroundTaskAssertionTimeoutExitCount), ("locked file", bg.cumulativeSuspendedWithLockedFileExitCount),
+                ("crash", bg.cumulativeBadAccessExitCount + bg.cumulativeIllegalInstructionExitCount + bg.cumulativeAbnormalExitCount),
+            ].filter { $0.1 > 0 }
+            if !kinds.isEmpty {
+                Diag.note("iOS report: background runs killed \(payload.timeStampBegin.formatted()) to \(payload.timeStampEnd.formatted()): " +
+                          kinds.map { "\($0.0) \($0.1)" }.joined(separator: ", "))
+            }
+        }
+    }
+
+    func didReceive(_ payloads: [MXDiagnosticPayload]) {
+        for payload in payloads {
+            for crash in payload.crashDiagnostics ?? [] {
+                Diag.note("iOS report: crash failed at \(payload.timeStampEnd.formatted()): \(crash.terminationReason ?? "") exception \(crash.exceptionType?.stringValue ?? "-") signal \(crash.signal?.stringValue ?? "-")")
+            }
+            for hang in payload.hangDiagnostics ?? [] {
+                Diag.note("iOS report: hang failed, \(hang.hangDuration.formatted()) at \(payload.timeStampEnd.formatted())")
+            }
+            for cpu in payload.cpuExceptionDiagnostics ?? [] {
+                Diag.note("iOS report: cpu limit failed, \(cpu.totalCPUTime.formatted()) in \(cpu.totalSampledTime.formatted())")
+            }
+            for disk in payload.diskWriteExceptionDiagnostics ?? [] {
+                Diag.note("iOS report: disk writes failed, \(disk.totalWritesCaused.formatted())")
+            }
+        }
+    }
+}
 
 /// Problem logs sent to the PhotoDrop log relay (a Cloudflare Worker), which adds them to an issue
 /// the developer reads. The app holds no key; users can turn it off in Settings > Diagnostics.
