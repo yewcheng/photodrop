@@ -39,6 +39,7 @@ enum Diag {
             note("previous run ended unfinished (killed by iOS, or swiped away) while: \(wasBusy.split(separator: "\n").joined(separator: ", ")). Last lines:\n    \(tail)")
         }
         MetricKitLog.shared.start()
+        MainWatch.shared.start()
         noteStorage()
     }
 
@@ -72,7 +73,7 @@ enum Diag {
 
     /// Words that mark a line as a problem, for Settings > Diagnostics.
     static let problemWords = ["ended", "failed", "fail ", "expired", "killed", "refused", "paused", "Paused", "EXCEPTION", "error", "Can't", "could not",
-                               "time ran out", "Stopped", "trying again", "Lost"]
+                               "time ran out", "Stopped", "trying again", "Lost", "stuck"]
 
     /// Marks work as started (`true`) or finished (`false`), kept on disk so a kill is noticed next launch.
     static func busy(_ what: String, _ on: Bool) {
@@ -90,6 +91,7 @@ enum Diag {
                 Task { await ProblemLog.send() }
             }
         }
+        if Thread.isMainThread { MainWatch.shared.lastMainLine = text }
         let line = Data("\(stamp.string(from: Date())) [\(os_proc_available_memory() >> 20)MB free] \(text)\n".utf8)
         lock.lock(); defer { lock.unlock() }
         if let handle = try? FileHandle(forWritingTo: url) {
@@ -141,6 +143,24 @@ import SwiftUI
 /// iOS's own reports of crashes, hangs and kills (including in the background), delivered at a later launch.
 final class MetricKitLog: NSObject, MXMetricManagerSubscriber {
     static let shared = MetricKitLog()
+
+    /// The blamed thread's call stack, innermost first, as library name + offset: enough to see whether the
+    /// main thread was stuck in Photos, Vision, SwiftUI, file reading, or PhotoDrop's own code.
+    static func frames(_ json: Data) -> String {
+        guard let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+              let stacks = root["callStacks"] as? [[String: Any]] else { return "(no stack)" }
+        let stack = stacks.first { ($0["threadAttributed"] as? Bool) == true } ?? stacks.first
+        var chain: [String] = []
+        var frame = (stack?["callStackRootFrames"] as? [[String: Any]])?.first
+        while let current = frame, chain.count < 60 {
+            chain.append("\(current["binaryName"] as? String ?? "?")+\(current["offsetIntoBinaryTextSegment"] as? Int ?? 0)")
+            frame = (current["subFrames"] as? [[String: Any]])?.first
+        }
+        // Outermost first in the JSON; show the innermost (where it was stuck) first, and collapse repeats.
+        var out: [String] = []
+        for item in chain.reversed() where out.last != item { out.append(item) }
+        return out.prefix(30).joined(separator: " < ")
+    }
     private var started = false
 
     func start() {
@@ -169,15 +189,65 @@ final class MetricKitLog: NSObject, MXMetricManagerSubscriber {
         for payload in payloads {
             for crash in payload.crashDiagnostics ?? [] {
                 Diag.note("iOS report: crash failed at \(payload.timeStampEnd.formatted()): \(crash.terminationReason ?? "") exception \(crash.exceptionType?.stringValue ?? "-") signal \(crash.signal?.stringValue ?? "-")")
+                Diag.note("iOS report: crashed thread: " + Self.frames(crash.callStackTree.jsonRepresentation()))
             }
             for hang in payload.hangDiagnostics ?? [] {
                 Diag.note("iOS report: hang failed, \(hang.hangDuration.formatted()) at \(payload.timeStampEnd.formatted())")
+                Diag.note("iOS report: hung thread: " + Self.frames(hang.callStackTree.jsonRepresentation()))
             }
             for cpu in payload.cpuExceptionDiagnostics ?? [] {
                 Diag.note("iOS report: cpu limit failed, \(cpu.totalCPUTime.formatted()) in \(cpu.totalSampledTime.formatted())")
             }
             for disk in payload.diskWriteExceptionDiagnostics ?? [] {
                 Diag.note("iOS report: disk writes failed, \(disk.totalWritesCaused.formatted())")
+            }
+        }
+    }
+}
+
+/// Notices when the main thread (which also draws the screen) stops answering, and logs it while it happens:
+/// iOS kills an app whose main thread is stuck for 10 seconds (0x8BADF00D), with no chance to log after.
+final class MainWatch: @unchecked Sendable {
+    static let shared = MainWatch()
+    private let lock = NSLock()
+    private var lastTick = Date()
+    private var started = false
+    /// The last line logged from the main thread: what it was doing just before getting stuck.
+    var lastMainLine: String {
+        get { lock.lock(); defer { lock.unlock() }; return _lastMainLine }
+        set { lock.lock(); _lastMainLine = newValue; lock.unlock() }
+    }
+    private var _lastMainLine = ""
+
+    func start() {
+        guard !started else { return }
+        started = true
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock(); self.lastTick = Date(); self.lock.unlock()
+        }
+        Thread.detachNewThread { [weak self] in
+            var stuckSince: Date?
+            var woke = Date()
+            while let self {
+                Thread.sleep(forTimeInterval: 1)
+                // If this thread itself slept far longer than a second, the whole app was suspended, not stuck.
+                let now = Date()
+                defer { woke = now }
+                if now.timeIntervalSince(woke) > 2.5 {
+                    self.lock.lock(); self.lastTick = now; self.lock.unlock()
+                    stuckSince = nil
+                    continue
+                }
+                self.lock.lock(); let last = self.lastTick; self.lock.unlock()
+                let gap = Date().timeIntervalSince(last)
+                if gap > 3, stuckSince == nil {
+                    stuckSince = last
+                    Diag.note("main thread stuck for \(Int(gap))s (iOS kills the app at 10). Last line from it: \(self.lastMainLine)")
+                } else if gap <= 3, let since = stuckSince {
+                    Diag.note("main thread free again after \(Int(Date().timeIntervalSince(since)))s")
+                    stuckSince = nil
+                }
             }
         }
     }
