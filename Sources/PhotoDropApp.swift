@@ -138,32 +138,24 @@ private struct BackupTab: View {
 
     @ViewBuilder private var connection: some View {
         Section("Connection") {
-            if let free = uploader.phoneFreeBytes {
-                InfoRow(title: "Phone", value: "\(fileSize(free)) free")
-            }
             if let manifest = uploader.manifest {
-                InfoRow(title: "Laptop", value: "Connected · \(fileSize(manifest.laptop_free_bytes)) free",
-                        info: uploader.lastContact.map { "Last heard from \($0.formatted(.relative(presentation: .named))). The app checks every few seconds while it's open." },
-                        isWarning: false)
-                InfoRow(title: "Desktop", value: manifest.desktop_online ? "Reachable" : "Offline", info: desktopInfo(manifest))
-                if let route = manifest.route {
-                    InfoRow(title: "Route", value: Self.routeLabel(route),
-                            info: route.hasPrefix("relay")
-                                ? "Tailscale is passing the traffic through one of its relay servers, which caps the speed at about 1–2 MB/s. "
-                                    + (Pairing.token == nil
-                                        ? "To skip Tailscale on the same Wi-Fi, pair once with the QR code on the laptop's pairing page; PhotoDrop then switches to your home network by itself."
-                                        : "On the same Wi-Fi as the laptop, PhotoDrop switches to your home network by itself. Turning Tailscale off and on again on both can also get a direct link.")
-                                : route == "direct" ? "Tailscale connects the phone straight to the laptop, so speed depends only on your Wi-Fi."
-                                : route == "home network" ? "The phone reaches the laptop over your home Wi-Fi without Tailscale."
-                                : "The laptop couldn't ask Tailscale how it reaches this phone.",
-                            isWarning: route.hasPrefix("relay"))
+                // One row instead of four: free space on each end, the desktop, and the route.
+                HStack(alignment: .top) {
+                    MiniStat(label: "Phone free", value: uploader.phoneFreeBytes.map(fileSize) ?? "–")
+                    MiniStat(label: "Laptop free", value: fileSize(manifest.laptop_free_bytes))
+                    MiniStat(label: "Desktop", value: manifest.desktop_online ? "Reachable" : "Offline",
+                             colour: manifest.desktop_online ? .primary : .orange)
+                    MiniStat(label: "Route", value: manifest.route.map(Self.routeShort) ?? "–",
+                             colour: manifest.route?.hasPrefix("relay") == true ? .orange : .primary)
+                }
+                if let note = connectionNote(manifest) {
+                    InfoRow(title: "Connection", value: note.short, info: note.long, isWarning: note.warning)
                 }
                 if manifest.desktop_online, uploader.moveTotal > 0 {
                     let done = uploader.moveTotal - manifest.holding.count
                     ProgressView(value: Double(done), total: Double(uploader.moveTotal)) {
                         // Files, not photos: a Live Photo or an edited photo is more than one file.
-                        let waiting = uploader.counts[.laptop] ?? 0
-                        Text("Copying to desktop: \(done) of \(uploader.moveTotal) files (\(waiting) photo\(waiting == 1 ? "" : "s") and video\(waiting == 1 ? "" : "s") waiting)").font(.caption)
+                        Text("Copying to desktop: \(done) of \(uploader.moveTotal) files").font(.caption)
                     }
                 }
             } else if serverURL.isEmpty {
@@ -184,6 +176,25 @@ private struct BackupTab: View {
         }
     }
 
+    /// Anything worth a line of its own: a slow route or a desktop problem. Nothing when all is well.
+    private func connectionNote(_ manifest: Manifest) -> (short: String, long: String, warning: Bool)? {
+        if let route = manifest.route, route.hasPrefix("relay") {
+            return ("Slow route", "Tailscale is passing the traffic through one of its relay servers, which caps the speed at about 1–2 MB/s. "
+                + (Pairing.token == nil
+                    ? "To skip Tailscale on the same Wi-Fi, pair once with the QR code on the laptop's pairing page; PhotoDrop then switches to your home network by itself."
+                    : "On the same Wi-Fi as the laptop, PhotoDrop switches to your home network by itself. Turning Tailscale off and on again on both can also get a direct link."), true)
+        }
+        if let desktop = desktopInfo(manifest) { return ("Desktop", desktop, true) }
+        return nil
+    }
+
+    static func routeShort(_ route: String) -> String {
+        if route == "direct" { return "Direct" }
+        if route.hasPrefix("relay") { return "Relay" }
+        if route == "home network" { return "Home Wi-Fi" }
+        return "Unknown"
+    }
+
     static func routeLabel(_ route: String) -> String {
         if route == "direct" { return "Tailscale, direct" }
         if route.hasPrefix("relay") { return "Tailscale, via relay (slow)" }
@@ -199,46 +210,39 @@ private struct BackupTab: View {
         return notes.isEmpty ? nil : notes.joined(separator: "\n\n")
     }
 
-    /// Current send speed, coloured: green fast, orange medium, red slow.
-    private struct SpeedRow: View {
-        let speed: Double?
-
-        var body: some View {
-            LabeledContent("Speed") {
-                if let speed {
-                    let megabytes = speed / 1_000_000
-                    let colour: Color = megabytes >= 5 ? .green : megabytes >= 1 ? .orange : .red
-                    Text("\(ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file))/s")
-                        .foregroundStyle(colour)
-                        .monospacedDigit()
-                } else {
-                    Text("Measuring…").foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
     /// Measured from this batch's own speed, so it includes time spent fetching from iCloud.
     private var timeLeft: String {
         let elapsed = Date().timeIntervalSince(uploader.batchStarted)
-        guard elapsed > 5, uploader.bytesDone > 0 else { return "Working it out…" }
+        guard elapsed > 5, uploader.bytesDone > 0 else { return "" }
         let seconds = Double(max(uploader.bytesTotal - uploader.bytesDone, 0)) / (Double(uploader.bytesDone) / elapsed)
         let formatter = DateComponentsFormatter()
         formatter.allowedUnits = seconds >= 3600 ? [.hour, .minute] : [.minute, .second]
         formatter.unitsStyle = .abbreviated
-        return "About " + (formatter.string(from: seconds) ?? "")
+        return (formatter.string(from: seconds) ?? "") + " left"
     }
 
     private var send: some View {
         Section("Send") {
             if uploader.running {
-                TransferProgress(uploader: uploader)
-                LabeledContent("Time left", value: timeLeft)
-                SpeedRow(speed: uploader.speed)
-                if uploader.iCloudDownloads > 0 {
-                    LabeledContent("From iCloud", value: "Downloading \(uploader.iCloudDownloads) \(uploader.iCloudDownloads == 1 ? "file" : "files")")
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("\(uploader.batchDone) of \(uploader.batchTotal) files").monospacedDigit()
+                        Spacer()
+                        Text("\(fileSize(uploader.bytesDone)) of \(fileSize(uploader.bytesTotal))").foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    .font(.footnote)
+                    ProgressView(value: Double(min(uploader.bytesDone, uploader.bytesTotal)), total: Double(max(uploader.bytesTotal, 1)))
                 }
-                Button("Stop", role: .destructive) { uploader.stop() }
+                HStack(spacing: 10) {
+                    SpeedText(speed: uploader.speed)
+                    Text(timeLeft).foregroundStyle(.secondary)
+                    if uploader.iCloudDownloads > 0 {
+                        Label("\(uploader.iCloudDownloads)", systemImage: "icloud.and.arrow.down").foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Stop", role: .destructive) { uploader.stop() }.buttonStyle(.borderless)
+                }
+                .font(.subheadline)
             } else {
                 Button("Send everything not sent yet") {
                     let ids = uploader.media.filter { uploader.state(of: $0) == .pending }.map(\.id)
@@ -252,11 +256,45 @@ private struct BackupTab: View {
                     }
                 }
             }
-            InfoRow(title: "Status", value: uploader.status, info: uploader.lastError)
-            if uploader.running, let note = uploader.backgroundNote {
-                Text(note).font(.caption).foregroundStyle(.secondary)
-            }
+            InfoRow(title: "Status", value: uploader.status,
+                    info: [uploader.lastError, uploader.running ? uploader.backgroundNote : nil].compactMap { $0 }.joined(separator: "\n\n").nilIfEmpty,
+                    isWarning: uploader.lastError != nil)
         }
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+/// Current send speed, coloured: green fast, orange medium, red slow.
+private struct SpeedText: View {
+    let speed: Double?
+
+    var body: some View {
+        if let speed {
+            let megabytes = speed / 1_000_000
+            Text("\(ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file))/s")
+                .foregroundStyle(megabytes >= 5 ? Color.green : megabytes >= 1 ? Color.orange : Color.red)
+                .monospacedDigit()
+        } else {
+            Text("Measuring…").foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct MiniStat: View {
+    let label: String
+    let value: String
+    var colour: Color = .primary
+
+    var body: some View {
+        VStack(spacing: 2) {
+            Text(value).font(.footnote.weight(.semibold)).foregroundStyle(colour).minimumScaleFactor(0.6).lineLimit(1)
+            Text(label).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
     }
 }
 
