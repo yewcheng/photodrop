@@ -789,6 +789,8 @@ struct Thumbnail: View {
     let id: String
     let side: CGFloat
     @State private var image: UIImage?
+    /// Bumped to ask again: after the app has been away, iOS can drop a request without ever answering it.
+    @State private var attempt = 0
 
     var body: some View {
         Color.gray.opacity(0.2)
@@ -800,7 +802,10 @@ struct Thumbnail: View {
             }
             .clipped()
             .contentShape(Rectangle())
-            .task(id: id) {
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                if image == nil { attempt += 1 }
+            }
+            .task(id: "\(id)#\(attempt)") {
                 // The lookup runs off the main thread, the preview comes from the phone (not iCloud), and the
                 // request is cancelled when scrolled away: thousands of these on the main thread made long lists lag.
                 let id = id
@@ -826,6 +831,13 @@ struct Thumbnail: View {
                     }
                 }
                 await withTaskCancellationHandler {
+                    // No picture after a few seconds: ask again (a few times), rather than stay grey for good.
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    if image == nil, attempt < 5, !Task.isCancelled {
+                        PHImageManager.default().cancelImageRequest(requestID)
+                        attempt += 1
+                        return
+                    }
                     try? await Task.sleep(nanoseconds: 120_000_000_000) // held while on screen
                 } onCancel: {
                     PHImageManager.default().cancelImageRequest(requestID)

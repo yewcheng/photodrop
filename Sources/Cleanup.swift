@@ -881,17 +881,27 @@ struct PickView: View {
     }
 
     /// People in the photo: a body or a face, found on a small copy so it's quick.
-    private nonisolated static func hasPeople(_ id: String) -> Bool {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return false }
+    /// nil when the picture couldn't be had in time: not saved, so it's checked again next time.
+    private nonisolated static func hasPeople(_ id: String) -> Bool? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
         let options = PHImageRequestOptions()
-        options.isSynchronous = true
         options.deliveryMode = .fastFormat
         options.isNetworkAccessAllowed = false
+        let lock = NSLock()
         var image: CGImage?
-        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 512, height: 512), contentMode: .aspectFit, options: options) { result, _ in
-            image = result?.cgImage
+        let done = DispatchSemaphore(value: 0)
+        // Asked with a time limit: after the app has been away, iOS sometimes never answers, which left
+        // "Looking for people" stuck at 0.
+        let request = PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 512, height: 512), contentMode: .aspectFit, options: options) { result, _ in
+            lock.lock(); image = result?.cgImage; lock.unlock()
+            done.signal()
         }
-        guard let image else { return false }
+        if done.wait(timeout: .now() + 5) == .timedOut {
+            PHImageManager.default().cancelImageRequest(request)
+            return nil
+        }
+        lock.lock(); let picture = image; lock.unlock()
+        guard let image = picture else { return nil }
         let bodies = VNDetectHumanRectanglesRequest()
         let faces = VNDetectFaceRectanglesRequest()
         try? VNImageRequestHandler(cgImage: image).perform([bodies, faces])
@@ -914,7 +924,7 @@ struct PickView: View {
             peopleProgress = (start, missing.count)
             let chunk = Array(missing[start..<min(start + 40, missing.count)])
             let found = await Task.detached(priority: .utility) {
-                Dictionary(uniqueKeysWithValues: chunk.map { ($0, Self.hasPeople($0)) })
+                Dictionary(uniqueKeysWithValues: chunk.compactMap { id in Self.hasPeople(id).map { (id, $0) } })
             }.value
             people.merge(found) { $1 }
             reorder()
