@@ -9,13 +9,14 @@ import Vision
 
 /// What a screenshot was kept for.
 enum NoteKind: String, Codable, CaseIterable, Sendable {
-    case task, event, idea, info, game
+    case task, event, idea, link, info, game
 
     var title: String {
         switch self {
         case .task: return "Tasks"
         case .event: return "Events"
         case .idea: return "Ideas"
+        case .link: return "Links"
         case .info: return "Info"
         case .game: return "Games"
         }
@@ -25,6 +26,7 @@ enum NoteKind: String, Codable, CaseIterable, Sendable {
         case .task: return "checkmark.circle"
         case .event: return "calendar"
         case .idea: return "lightbulb"
+        case .link: return "link"
         case .info: return "doc.text"
         case .game: return "gamecontroller"
         }
@@ -295,13 +297,24 @@ final class NotesStore: ObservableObject {
         }
     }
 
+    /// Screenshots, plus any photo you've put in an album called "Notes" (a sign, a whiteboard, a page...).
     private nonisolated static func unreadScreenshots(skipping done: Set<String>) -> [String] {
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "(mediaSubtypes & %d) != 0", PHAssetMediaSubtype.photoScreenshot.rawValue)
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)] // oldest first, so merged notes grow in order
         var ids: [String] = []
+        var seen = Set<String>()
         PHAsset.fetchAssets(with: .image, options: options).enumerateObjects { asset, _, _ in
-            if !done.contains(asset.localIdentifier) { ids.append(asset.localIdentifier) }
+            if !done.contains(asset.localIdentifier) { ids.append(asset.localIdentifier); seen.insert(asset.localIdentifier) }
+        }
+        let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+        albums.enumerateObjects { album, _, _ in
+            guard album.localizedTitle?.trimmingCharacters(in: .whitespaces).lowercased() == "notes" else { return }
+            let inAlbum = PHFetchOptions()
+            inAlbum.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+            PHAsset.fetchAssets(in: album, options: inAlbum).enumerateObjects { asset, _, _ in
+                if !done.contains(asset.localIdentifier), seen.insert(asset.localIdentifier).inserted { ids.append(asset.localIdentifier) }
+            }
         }
         return ids
     }
@@ -608,7 +621,9 @@ private enum ClaudeReader {
     Kinds:
     - task: something they need to do (pay, book, reply, buy, renew), with any deadline.
     - event: something happening at a time and place (flight, booking, concert, appointment).
-    - idea: something to try, make, cook, learn, buy or visit someday.
+    - idea: something to try, make, cook, learn, buy or visit someday, including their own half-formed thoughts.
+    - link: a page, post, video, product or place they saved to look at later. Put the address in facts if it shows; \
+    otherwise name the site or app and what to search for.
     - info: information worth keeping (an article, instructions, a price comparison, an address, a code, a receipt).
     - game: moments from a game (scores, wins, characters, achievements). Group a game's screenshots into one item.
 
@@ -624,7 +639,11 @@ private enum ClaudeReader {
     - screenshots: the numbers of the screenshots it came from. Screenshots of the same thing go in one item.
     - merge_into: if it continues one of the existing notes listed, that note's id; otherwise "".
 
-    Put screenshots with nothing worth keeping (a home screen, a meme with no lasting use, an accidental capture) in skip. \
+    Some images are photos, not screenshots (a sign, a whiteboard, a page, a product): treat them the same way. \
+    Be strict: most phones hold many random captures. Put anything with nothing worth keeping in skip: a home or lock \
+    screen, a chat with nothing to act on, a meme or joke, a game screen with no lasting achievement, an accidental or \
+    blank capture, a photo of a scene with no information in it. Only make a note when there is something to do, \
+    remember, look up or try. \
     Every screenshot number goes in exactly one item or in skip.
     """
 
@@ -970,7 +989,7 @@ private struct ReadingSettings: View {
             } header: {
                 Text("Claude (optional, paid)")
             } footer: {
-                Text("Better at picking out what matters, and reads the images, not just the text. Get a key at platform.claude.com. With this on, screenshots and their text are sent to Anthropic's API to be read; nothing else from your library is. A batch of up to six screenshots costs roughly 2 to 5 US cents, billed to the key's account. The key stays in this phone's Keychain.")
+                Text("Better at picking out what matters, and reads the images, not just the text. Get a key at platform.claude.com. With this on, screenshots and their text are sent to Anthropic's API to be read; nothing else from your library is, except photos you put in an album called "Notes" (a sign, a whiteboard, a page you want noted). A batch of up to six screenshots costs roughly 2 to 5 US cents, billed to the key's account. The key stays in this phone's Keychain.")
             }
             if store.rereadableCount > 0 {
                 Section {

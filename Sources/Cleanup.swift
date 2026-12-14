@@ -782,7 +782,7 @@ struct CleanupTab: View {
                     if uploader.confirming {
                         Button("Stop checking", role: .destructive) { uploader.stopConfirming() }
                     } else {
-                        Button("Check \(uploader.unconfirmedCount) items against older backups") { uploader.confirmArchive() }
+                        Button("Check older backups (\(uploader.unconfirmedCount) not confirmed)") { uploader.confirmArchive() }
                             .disabled(uploader.unconfirmedCount == 0 || uploader.running)
                     }
                     if let status = uploader.confirmStatus { Text(status).foregroundStyle(.secondary) }
@@ -799,7 +799,7 @@ struct CleanupTab: View {
                 } header: {
                     Text("Older backups")
                 } footer: {
-                    Text("These were already on the desktop before PhotoDrop, matched only by name and size. Checking compares checksums without sending anything again; matches can then be deleted. It keeps going after you leave the app, and carries on where it stopped.")
+                    Text("These were already on the desktop before PhotoDrop, matched only by name and size. Checking compares checksums without sending anything again; matches can then be deleted. The number counts every item not confirmed yet, including ones already checked that came out different from the desktop copy or are only in iCloud, so it won't reach zero by checking again: the line above says how many are which.")
                 }
                 if cleanup.scanned {
                     let summary = cleanup.summary
@@ -813,9 +813,9 @@ struct CleanupTab: View {
                                     .disabled(uploader.running)
                             }
                         } header: {
-                            Text("Set aside: \(summary.asideCount) items")
+                            Text("Waiting for backup: \(summary.asideCount) items")
                         } footer: {
-                            Text("These look like clutter but aren't confirmed on the desktop yet. Each moves to Suggestions by itself once it's sent and its checksum matches; for photos already on the desktop before PhotoDrop, run the older-backups check above.")
+                            Text("Clutter PhotoDrop found (similar shots, blurry photos, screenshots...) that it won't suggest deleting yet, because the desktop doesn't have a confirmed copy. Each moves to Suggestions by itself once it's sent and confirmed, or, for photos already on the desktop before PhotoDrop, once the older-backups check confirms it.")
                         }
                     }
                     Section("Suggestions") {
