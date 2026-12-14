@@ -523,7 +523,9 @@ async def confirm_archive(request: Request) -> dict:
 
 
 def confirm_items(items: list) -> dict:
-    confirmed, different = [], []
+    # unreadable: the desktop copy couldn't be read (desktop off or asleep, or the file moved);
+    # waiting: sent by PhotoDrop and still on the laptop, so not on the desktop yet.
+    confirmed, different, unreadable, waiting = [], [], [], []
     for item in items:
         key, sha = str(item.get("key", "")), str(item.get("sha256", "")).lower()
         with db() as conn:
@@ -534,15 +536,19 @@ def confirm_items(items: list) -> dict:
                 different.append(key)
             elif known["state"] == "verified":
                 confirmed.append(key)
+            else:
+                waiting.append(key)
             continue
         if not row or not row["path"]:
+            unreadable.append(key)
             continue
         path = Path(row["path"])
         try:
             matches = sha256_file(path) == sha
             stat = path.stat()
         except OSError:
-            continue  # the desktop went away; the phone can ask again later
+            unreadable.append(key)  # the desktop went away; the phone can ask again later
+            continue
         if not matches:
             # shortcut: only the first file with this name and size is checked; a second copy elsewhere isn't tried.
             different.append(key)
@@ -554,7 +560,7 @@ def confirm_items(items: list) -> dict:
                 (key, path.name, stat.st_size, sha, stat.st_mtime, str(path), time.time()),
             )
         confirmed.append(key)
-    return {"confirmed": confirmed, "different": different}
+    return {"confirmed": confirmed, "different": different, "unreadable": unreadable, "waiting": waiting}
 
 
 @app.get("/media")

@@ -802,15 +802,6 @@ struct CleanupTab: View {
                 } footer: {
                     Text("Looks through the whole library on battery too, pausing only when the battery is under 20% or Low Power Mode is on. It keeps going after you leave the app. Only items confirmed on the desktop are suggested, and you choose what goes.")
                 }
-                if !uploader.deletablePhotos.isEmpty || !uploader.deletableVideos.isEmpty {
-                    Section {
-                        DeleteButtons(uploader: uploader)
-                    } header: {
-                        Text("Everything already on the desktop")
-                    } footer: {
-                        Text(DeleteButtons.warning(uploader))
-                    }
-                }
                 Section {
                     if uploader.confirming {
                         Button("Stop checking", role: .destructive) { uploader.stopConfirming() }
@@ -871,6 +862,15 @@ struct CleanupTab: View {
                 }
                 if let message = uploader.deleteMessage {
                     Section { Text(message) }
+                }
+                if !uploader.deletablePhotos.isEmpty || !uploader.deletableVideos.isEmpty {
+                    Section {
+                        DeleteButtons(uploader: uploader)
+                    } header: {
+                        Text("Everything already on the desktop")
+                    } footer: {
+                        Text(DeleteButtons.warning(uploader))
+                    }
                 }
             }
             .navigationTitle("Clean up")

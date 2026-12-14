@@ -160,9 +160,9 @@ with tempfile.TemporaryDirectory() as tmp:
         old = {"key": "img_old.heic|5", "sha256": hashlib.sha256(b"12345").hexdigest()}
         confirm = lambda items, user=USER: call("POST", "/confirm-archive", json.dumps(items).encode(), user=user)
         assert confirm([old], user=None)[0] == 403
-        assert confirm([{**old, "sha256": "0" * 64}])[1] == {"confirmed": [], "different": ["img_old.heic|5"]}
+        assert confirm([{**old, "sha256": "0" * 64}])[1] == {"confirmed": [], "different": ["img_old.heic|5"], "unreadable": [], "waiting": []}
         assert call("GET", "/manifest")[1]["verified"].count("img_old.heic|5") == 0
-        assert confirm([old, {"key": "missing|1", "sha256": "0" * 64}])[1] == {"confirmed": ["img_old.heic|5"], "different": []}
+        assert confirm([old, {"key": "missing|1", "sha256": "0" * 64}])[1] == {"confirmed": ["img_old.heic|5"], "different": [], "unreadable": ["missing|1"], "waiting": []}
         assert "img_old.heic|5" in call("GET", "/manifest")[1]["verified"]
         assert call("POST", "/still-there", json.dumps(["img_old.heic|5"]).encode())[1] == ["img_old.heic|5"]
 

@@ -627,6 +627,7 @@ final class Uploader: ObservableObject {
             let job = BackgroundJob(title: "Checking older backups") { Uploader.shared.stopConfirming() }
             defer { job.finish() }
             var (confirmed, different, skipped) = (0, 0, 0)
+            var (unreadable, waitingOnLaptop) = (0, 0)
             var notOnDesktop: Set<String> = []
             var batch: [[String: String]] = []
             var batchBytes: Int64 = 0
@@ -674,6 +675,8 @@ final class Uploader: ObservableObject {
                     if batch.count >= 50 || batchBytes > 1_000_000_000 {
                         let reply = try await postConfirm(batch, base: base)
                         (confirmed, different) = (confirmed + reply.confirmed.count, different + reply.different.count)
+                    unreadable += reply.unreadable?.count ?? 0
+                    waitingOnLaptop += reply.waiting?.count ?? 0
                         checkedKeys.formUnion(reply.different)
                         saveChecked()
                         (batch, batchBytes) = ([], 0)
@@ -682,6 +685,8 @@ final class Uploader: ObservableObject {
                 if !batch.isEmpty {
                     let reply = try await postConfirm(batch, base: base)
                     (confirmed, different) = (confirmed + reply.confirmed.count, different + reply.different.count)
+                    unreadable += reply.unreadable?.count ?? 0
+                    waitingOnLaptop += reply.waiting?.count ?? 0
                     checkedKeys.formUnion(reply.different)
                 }
                 saveChecked()
@@ -693,7 +698,9 @@ final class Uploader: ObservableObject {
                 confirmStatus = "Stopped: \(error.localizedDescription). \(confirmed) confirmed so far."
             }
             if different > 0 { confirmStatus! += " · \(different) differ from the desktop copy and stay on the phone" }
-            if skipped > 0 { confirmStatus! += " · \(skipped) only in iCloud, skipped" }
+            if skipped > 0 { confirmStatus! += " · \(skipped) only in iCloud or unreadable on this phone, skipped" }
+            if unreadable > 0 { confirmStatus! += " · \(unreadable) couldn't be read on the desktop (is it on and reachable?), tried again next time" }
+            if waitingOnLaptop > 0 { confirmStatus! += " · \(waitingOnLaptop) still on the laptop, waiting to reach the desktop" }
             if !notOnDesktop.isEmpty { confirmStatus! += " · \(notOnDesktop.count) have files not on the desktop yet" }
             if earlierDifferent > 0 { confirmStatus! += " · \(earlierDifferent) found different from the desktop copy before" }
             if earlierCloud > 0 { confirmStatus! += " · \(earlierCloud) only in iCloud before" }
@@ -707,7 +714,13 @@ final class Uploader: ObservableObject {
 
     func stopConfirming() { confirmTask?.cancel() }
 
-    private struct ConfirmReply: Decodable { let confirmed: [String]; let different: [String] }
+    private struct ConfirmReply: Decodable {
+        let confirmed: [String]
+        let different: [String]
+        /// Missing from older receivers.
+        let unreadable: [String]?
+        let waiting: [String]?
+    }
 
     /// iOS drops open connections for a moment when the app is left (and when Wi-Fi or a VPN switches),
     /// which showed as "connection lost". Those blips are tried again a few times before giving up.
