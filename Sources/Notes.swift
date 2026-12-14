@@ -989,7 +989,7 @@ private struct ReadingSettings: View {
             } header: {
                 Text("Claude (optional, paid)")
             } footer: {
-                Text("Better at picking out what matters, and reads the images, not just the text. Get a key at platform.claude.com. With this on, screenshots and their text are sent to Anthropic's API to be read; nothing else from your library is, except photos you put in an album called "Notes" (a sign, a whiteboard, a page you want noted). A batch of up to six screenshots costs roughly 2 to 5 US cents, billed to the key's account. The key stays in this phone's Keychain.")
+                Text("Better at picking out what matters, and reads the images, not just the text. Get a key at platform.claude.com. With this on, screenshots and their text are sent to Anthropic's API to be read; nothing else from your library is, except photos you put in an album called \"Notes\" (a sign, a whiteboard, a page you want noted). A batch of up to six screenshots costs roughly 2 to 5 US cents, billed to the key's account. The key stays in this phone's Keychain.")
             }
             if store.rereadableCount > 0 {
                 Section {
