@@ -154,8 +154,10 @@ private struct BackupTab: View {
                     }
                 }
             } else if serverURL.isEmpty {
+                phoneFree
                 InfoRow(title: "Laptop", value: "Not set up", info: "Add the laptop address in Settings.")
             } else if uploader.connecting {
+                phoneFree
                 HStack {
                     Text("Laptop")
                     Spacer()
@@ -164,10 +166,18 @@ private struct BackupTab: View {
                 }
                 .font(.subheadline)
             } else {
+                phoneFree
                 let seen = uploader.lastContact.map { " · last seen \($0.formatted(.relative(presentation: .named)))" } ?? ""
                 InfoRow(title: "Laptop", value: "Not connected" + seen,
                         info: (uploader.lastError ?? "Check that the laptop is on and connected to Tailscale.") + " PhotoDrop keeps trying every few seconds while it's open.")
             }
+        }
+    }
+
+    /// Shown whether or not the laptop answers: it's about this phone, not the laptop.
+    @ViewBuilder private var phoneFree: some View {
+        if let free = uploader.phoneFreeBytes {
+            InfoRow(title: "Phone", value: "\(fileSize(free)) free")
         }
     }
 
