@@ -1,6 +1,7 @@
 import AVKit
 import BackgroundTasks
 import Photos
+import PhotosUI
 import SwiftUI
 import Vision
 
@@ -1316,10 +1317,35 @@ private struct BlackPresentation: ViewModifier {
 }
 
 /// A photo at screen size, or a playable video.
+/// Plays a Live Photo: touch and hold it, or tap the LIVE button.
+private struct LivePhotoView: UIViewRepresentable {
+    let livePhoto: PHLivePhoto
+    let playToken: Int
+
+    func makeUIView(context: Context) -> PHLivePhotoView {
+        let view = PHLivePhotoView()
+        view.contentMode = .scaleAspectFit
+        return view
+    }
+
+    func updateUIView(_ view: PHLivePhotoView, context: Context) {
+        if view.livePhoto !== livePhoto { view.livePhoto = livePhoto }
+        if context.coordinator.played != playToken {
+            context.coordinator.played = playToken
+            if playToken > 0 { view.startPlayback(with: .full) }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator { var played = 0 }
+}
+
 private struct FullMedia: View {
     let id: String
     @State private var image: UIImage?
     @State private var player: AVPlayer?
+    @State private var livePhoto: PHLivePhoto?
+    @State private var playToken = 0
 
     // Nothing is loaded in init: every page's init ran again on each swipe, which made swiping go frame by frame.
 
@@ -1327,6 +1353,17 @@ private struct FullMedia: View {
         ZStack {
             if let player {
                 VideoPlayer(player: player)
+            } else if let livePhoto {
+                LivePhotoView(livePhoto: livePhoto, playToken: playToken)
+                    .overlay(alignment: .topLeading) {
+                        Button { playToken += 1 } label: {
+                            Label("LIVE", systemImage: "livephoto.play").font(.caption.bold())
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(Color.black.opacity(0.55), in: Capsule()).foregroundStyle(.white)
+                        }
+                        .padding(12)
+                        .accessibilityLabel("Play Live Photo")
+                    }
             } else if let image {
                 Image(uiImage: image).resizable().scaledToFit()
             } else {
@@ -1346,6 +1383,16 @@ private struct FullMedia: View {
                 PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { item, _ in
                     guard let item else { return }
                     Task { @MainActor in player = AVPlayer(playerItem: item) }
+                }
+            } else if asset.mediaSubtypes.contains(.photoLive) {
+                // Shown as a Live Photo: hold it, or tap LIVE, to see the moments around the shot.
+                let options = PHLivePhotoRequestOptions()
+                options.deliveryMode = .opportunistic
+                options.isNetworkAccessAllowed = true
+                let side = UIScreen.main.bounds.height * UIScreen.main.scale
+                PHImageManager.default().requestLivePhoto(for: asset, targetSize: CGSize(width: side, height: side), contentMode: .aspectFit, options: options) { result, _ in
+                    guard let result else { return }
+                    DispatchQueue.main.async { livePhoto = result }
                 }
             } else {
                 let options = PHImageRequestOptions()

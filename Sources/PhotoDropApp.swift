@@ -783,6 +783,7 @@ struct Thumbnail: View {
     let id: String
     let side: CGFloat
     @State private var image: UIImage?
+    @State private var live = false
     /// Bumped to ask again: after the app has been away, iOS can drop a request without ever answering it.
     @State private var attempt = 0
 
@@ -792,6 +793,13 @@ struct Thumbnail: View {
             .overlay {
                 if let image {
                     Image(uiImage: image).resizable().scaledToFill()
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if live {
+                    Image(systemName: "livephoto").font(.caption).foregroundStyle(.white)
+                        .padding(3).background(Circle().fill(Color.black.opacity(0.35))).padding(4) // no shadow: slow when scrolling
+                        .accessibilityLabel("Live Photo")
                 }
             }
             .clipped()
@@ -810,6 +818,7 @@ struct Thumbnail: View {
                     return asset
                 }.value
                 guard let asset = found, !Task.isCancelled else { return }
+                live = asset.mediaSubtypes.contains(.photoLive)
                 let options = PHImageRequestOptions()
                 options.deliveryMode = .opportunistic
                 options.resizeMode = .fast
