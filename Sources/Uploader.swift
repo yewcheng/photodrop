@@ -1102,6 +1102,33 @@ final class Uploader: ObservableObject {
         start(ids: ids)
     }
 
+    /// Older-backup items sent again as fresh copies: the laptop stores and verifies them the normal way
+    /// (keeping any same-named file already on the desktop), so they end up confirmed by checksum.
+    private var forceIds: Set<String> = []
+
+    /// A file still to send: normally not on the laptop or desktop; for a re-send, not verified yet.
+    private func needsSending(_ key: String?, of item: Media) -> Bool {
+        forceIds.contains(item.id) ? !(key.map(verifiedKeys.contains) ?? false) : !isKnown(key)
+    }
+
+    func resendUnconfirmed() {
+        guard !running, !confirming else { return }
+        let (library, desktop, laptop, verified) = (media, desktopKeys, laptopKeys, verifiedKeys)
+        Task {
+            let ids = await Task.detached(priority: .userInitiated) { () -> Set<String> in
+                Set(library.filter {
+                    Self.state(keys: $0.keys, desktop: desktop, laptop: laptop) == .desktop
+                        && !$0.keys.allSatisfy { $0.map(verified.contains) == true }
+                }.map(\.id))
+            }.value
+            guard !ids.isEmpty else { return }
+            Diag.note("resend: \(ids.count) older-backup items")
+            forceIds = ids
+            freshIds = ids
+            start(ids: ids)
+        }
+    }
+
     func start(ids: Set<String>, resume: Bool = false) {
         guard !running, let base = baseURL else { return }
         // Clean-up jobs carry on alongside: they only read photos on the phone, and each keeps its progress moving.
@@ -1183,6 +1210,7 @@ final class Uploader: ObservableObject {
             running = false
             Diag.busy("sending", false)
             freshIds = []
+            forceIds = []
             UIApplication.shared.isIdleTimerDisabled = false
             finishContinued(success: interruptedIds == nil)
             await refresh()
@@ -1258,7 +1286,7 @@ final class Uploader: ObservableObject {
         var files = 0
         var total: Int64 = 0
         for item in media where ids.contains(item.id) {
-            let missing = item.keys.indices.filter { !isKnown(item.keys[$0]) }
+            let missing = item.keys.indices.filter { needsSending(item.keys[$0], of: item) }
             if missing.isEmpty, !freshIds.contains(item.id) { continue } // fresh ones are counted as their files are found
             if files >= limit { break }
             plan.append(item)
@@ -1304,7 +1332,7 @@ final class Uploader: ObservableObject {
                 let (item, files) = looked.removeFirst()
                 // The total was counted from the saved library list; the photo may have changed since
                 // (deleted, edited, or a file already sent). Keep "X of Y" honest so it ends at Y of Y.
-                let expected = item.keys.filter { !isKnown($0) }.count
+                let expected = item.keys.filter { needsSending($0, of: item) }.count
                 guard let files else {
                     batchDone += expected
                     continue
@@ -1313,7 +1341,7 @@ final class Uploader: ObservableObject {
                 // uploader, and doing that for thousands of photos in a row froze the app until iOS killed it.
                 if failed[item.id] != nil { failed[item.id] = nil }
                 var found = 0
-                for file in files where !isKnown(file.key) {
+                for file in files where needsSending(file.key, of: item) {
                     queued.append((item, file.resource, file.name)); found += 1
                 }
                 if found < expected { batchDone += expected - found } else if found > expected { batchTotal += found - expected }
@@ -1452,6 +1480,7 @@ final class Uploader: ObservableObject {
             URLQueryItem(name: "month", value: item.month),
             URLQueryItem(name: "sha256", value: try await Self.sha256(of: file)),
             URLQueryItem(name: "mtime", value: String(date.timeIntervalSince1970)),
+            URLQueryItem(name: "force", value: forceIds.contains(item.id) ? "true" : "false"),
         ]
         // URLComponents leaves "+" alone, and the server would read it as a space.
         components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")

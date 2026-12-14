@@ -825,6 +825,10 @@ struct CleanupTab: View {
                             .disabled(uploader.unconfirmedCount == 0 || uploader.running)
                     }
                     if let status = uploader.confirmStatus { Text(status).foregroundStyle(.secondary) }
+                    if !uploader.confirming, uploader.unconfirmedCount > 0 {
+                        Button("Send these \(uploader.unconfirmedCount) again") { uploader.resendUnconfirmed() }
+                            .disabled(uploader.running)
+                    }
                     if !uploader.missingParts.isEmpty, !uploader.confirming {
                         Button("Send missing files of \(uploader.missingParts.count) items") {
                             uploader.sendMissingParts(ids: Set(uploader.missingParts))
@@ -838,7 +842,7 @@ struct CleanupTab: View {
                 } header: {
                     Text("Older backups")
                 } footer: {
-                    Text("These were already on the desktop before PhotoDrop, matched only by name and size. Checking compares checksums without sending anything again; matches can then be deleted. The number counts every item not confirmed yet, including ones already checked that came out different from the desktop copy or are only in iCloud, so it won't reach zero by checking again: the line above says how many are which.")
+                    Text("These were already on the desktop before PhotoDrop, matched only by name and size. Checking compares checksums without sending anything again; matches can then be deleted. The number counts every item not confirmed yet, including ones already checked that came out different from the desktop copy or are only in iCloud, so it won't reach zero by checking again: the line above says how many are which. Send these again sends the phone's own copies so the desktop gets verified ones; a file already there with the same name is kept.")
                 }
                 if cleanup.scanned {
                     let summary = cleanup.summary
