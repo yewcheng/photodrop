@@ -1189,7 +1189,13 @@ struct PickView: View {
             Button("Delete \(chosen.count)", role: .destructive) {
                 let ids = chosen
                 Task {
-                    let gone = await uploader.deleteFromPhone(ids: ids)
+                    // Exact copies (same size and pixels as their set's kept photo) can go without the laptop,
+                    // once the phone confirms they're byte-for-byte the same and the kept one stays.
+                    var copies: [String: String] = [:]
+                    for group in groups where group.count > 1 {
+                        for id in group.dropFirst() where ids.contains(id) && duplicates.contains(id) { copies[id] = group[0] }
+                    }
+                    let gone = await uploader.deleteFromPhone(ids: ids, identicalTo: copies)
                     Cleanup.shared.prune(onPhone: Set(uploader.media.map(\.id)))
                     chosen.subtract(gone) // anything not deleted (laptop away, cancelled) stays marked
                 }

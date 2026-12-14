@@ -482,20 +482,39 @@ final class Uploader: ObservableObject {
     @Published private(set) var waitingDelete: Set<String> = []
 
     /// Returns the items actually deleted, so the screen only unmarks those.
+    /// `identicalTo` maps a marked photo to the one it duplicates (its set's kept photo). If the two are
+    /// byte-for-byte the same on this phone, and the other one stays, it can go without asking the laptop:
+    /// nothing is lost, so this works with the laptop and desktop switched off.
     @discardableResult
-    func deleteFromPhone(ids: Set<String>) async -> Set<String> {
-        guard baseURL != nil else { return [] }
+    func deleteFromPhone(ids: Set<String>, identicalTo: [String: String] = [:]) async -> Set<String> {
+        guard baseURL != nil || !identicalTo.isEmpty else { return [] }
         // Searching the whole library happens off the main thread, so pressing Delete doesn't freeze.
         let all = media
         let items = await Task.detached(priority: .userInitiated) { all.filter { ids.contains($0.id) } }.value
         do {
+            var identical = Set<String>()
+            // Exact duplicates whose original stays on the phone: compared file by file here, no laptop needed.
+            let duplicates = identicalTo.filter { ids.contains($0.key) && !ids.contains($0.value) }
+            if !duplicates.isEmpty {
+                deleteMessage = "Comparing \(duplicates.count) duplicate\(duplicates.count == 1 ? "" : "s") with the photo kept…"
+                let same = await Task.detached(priority: .userInitiated) { () -> [String] in
+                    var same: [String] = []
+                    for (copy, original) in duplicates {
+                        if let a = await Uploader.localFingerprint(copy), let b = await Uploader.localFingerprint(original), a == b { same.append(copy) }
+                    }
+                    return same
+                }.value
+                Diag.note("delete: \(same.count) of \(duplicates.count) duplicates identical to the photo kept")
+                identical = Set(same)
+            }
             // Ask again: the database says it was verified, this says it's still there.
             // Copies confirmed while marking, in the last 15 minutes, aren't asked about again.
-            let keys = items.flatMap { $0.keys.compactMap { $0 } }
+            // Identical duplicates aren't asked about: they don't need the laptop.
+            let keys = items.filter { !identical.contains($0.id) }.flatMap { $0.keys.compactMap { $0 } }
             let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > Self.presentFor }) ?? true }
             Diag.note("delete: \(items.count) items, asking laptop about \(stale.count) keys")
             var unreachable = false
-            if !stale.isEmpty {
+            if !stale.isEmpty, baseURL != nil {
                 deleteMessage = "Checking the desktop still has \(stale.count == keys.count ? "them" : "\(stale.count) of them")…"
                 do {
                     _ = try await checkPresent(stale, waiting: { [weak self] _ in
@@ -510,9 +529,10 @@ final class Uploader: ObservableObject {
                 }
             }
             let present = Set(keys.filter { presentAt[$0] != nil })
-            let safe = items.filter { $0.keys.allSatisfy { $0.map(present.contains) == true } }.map(\.id)
+            let safe = items.filter { identical.contains($0.id) || $0.keys.allSatisfy { $0.map(present.contains) == true } }.map(\.id)
             // Couldn't ask the laptop: keep the rest marked and bring the delete prompt up when it's back.
             waitingDelete = unreachable ? Set(items.map(\.id)).subtracting(safe) : []
+            if unreachable, !safe.isEmpty { deleteMessage = nil }
             guard !safe.isEmpty else {
                 deleteMessage = unreachable
                     ? "Waiting for the laptop. The delete prompt comes up by itself when it's back."
@@ -737,6 +757,21 @@ final class Uploader: ObservableObject {
     }
 
     /// Streams the original from the library through SHA-256, with no copy on disk: the phone may be nearly full.
+    /// Every file of a photo (the picture, a Live Photo's video, an edit), fingerprinted from the phone itself.
+    /// nil if any of it is only in iCloud or can't be read.
+    nonisolated static func localFingerprint(_ id: String) async -> [String]? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
+        let resources = PHAssetResource.assetResources(for: asset).filter { wanted.contains($0.type) }
+            .sorted { $0.type.rawValue < $1.type.rawValue }
+        guard !resources.isEmpty else { return nil }
+        var prints: [String] = []
+        for resource in resources {
+            guard isOnPhone(resource), let sha = try? await libraryChecksum(resource) else { return nil }
+            prints.append("\(resource.type.rawValue):\(sha)")
+        }
+        return prints
+    }
+
     private nonisolated static func libraryChecksum(_ resource: PHAssetResource) async throws -> String {
         let hasher = Hasher()
         let options = PHAssetResourceRequestOptions()
