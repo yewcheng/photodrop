@@ -370,6 +370,7 @@ final class Cleanup: ObservableObject {
         inBackground = true
         task.expirationHandler = {
             Diag.note("clutter: iOS ended the background run")
+            UserDefaults.standard.set(true, forKey: "clutterInterrupted")
             Task { @MainActor in Cleanup.shared.task?.cancel() }
         }
         report()
@@ -399,14 +400,26 @@ final class Cleanup: ObservableObject {
     }
 
     /// Drops suggestions for items no longer on the phone.
-    func prune(onPhone: Set<String>) {
-        similar = similar.map { $0.filter(onPhone.contains) }.filter { $0.count > 1 }
-        screenshots = screenshots.filter(onPhone.contains)
-        shortVideos = shortVideos.filter(onPhone.contains)
-        burstExtras = burstExtras.filter(onPhone.contains)
-        blurry = blurry.filter(onPhone.contains)
-        sharperFrames = sharperFrames.filter { onPhone.contains($0.key) }
+    /// Drops deleted photos from the lists. Given what was deleted (a few), not what's left (~100,000):
+    /// building that set on the main thread after every delete froze the screen.
+    func prune(removed: Set<String>) {
+        guard !removed.isEmpty else { return }
+        let keep = { (id: String) in !removed.contains(id) }
+        similar = similar.map { $0.filter(keep) }.filter { $0.count > 1 }
+        screenshots = screenshots.filter(keep)
+        shortVideos = shortVideos.filter(keep)
+        burstExtras = burstExtras.filter(keep)
+        blurry = blurry.filter(keep)
+        sharperFrames = sharperFrames.filter { keep($0.key) }
         saveResults()
+    }
+
+    /// iOS ended the last run early (it does, sometimes, for no reason it gives): carry on when the app is back.
+    func resumeIfInterrupted() {
+        guard UserDefaults.standard.bool(forKey: "clutterInterrupted"), !running else { return }
+        UserDefaults.standard.set(false, forKey: "clutterInterrupted")
+        Diag.note("clutter: carrying on after iOS ended the last run")
+        scan(Uploader.shared)
     }
 
     // MARK: Blurry photos
@@ -1231,7 +1244,7 @@ struct PickView: View {
                         for id in group.dropFirst() where ids.contains(id) && duplicates.contains(id) { copies[id] = group[0] }
                     }
                     let gone = await uploader.deleteFromPhone(ids: ids, identicalTo: copies)
-                    Cleanup.shared.prune(onPhone: Set(uploader.media.map(\.id)))
+                    Cleanup.shared.prune(removed: gone)
                     chosen.subtract(gone) // anything not deleted (laptop away, cancelled) stays marked
                 }
             }

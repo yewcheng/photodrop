@@ -617,12 +617,19 @@ final class Uploader: ObservableObject {
         guard !confirming, !running, let base = baseURL else { return }
         confirming = true
         let checked = checkedKeys
-        // Photos already checked without a match are left out, so each run picks up where the last stopped.
-        let items = unconfirmed.filter { item in item.keys.contains { $0.map { !checked.contains($0) } ?? false } }
-        let earlier = unconfirmed.count - items.count
-        let earlierKeys = Set(unconfirmed.flatMap { $0.keys.compactMap { $0 } }).intersection(checked)
-        let (earlierCloud, earlierDifferent) = (earlierKeys.intersection(icloudKeys).count, earlierKeys.subtracting(icloudKeys).count)
+        let (library, desktop, laptop, verified, cloud) = (media, desktopKeys, laptopKeys, verifiedKeys, icloudKeys)
         confirmTask = Task {
+            // Worked out off the main thread: going through ~100,000 items here froze the screen ("confirm: item 0").
+            let (items, earlier, earlierCloud, earlierDifferent) = await Task.detached(priority: .userInitiated) { () -> ([Media], Int, Int, Int) in
+                let unconfirmed = library.filter {
+                    Self.state(keys: $0.keys, desktop: desktop, laptop: laptop) == .desktop
+                        && !$0.keys.allSatisfy { $0.map(verified.contains) == true }
+                }
+                // Photos already checked without a match are left out, so each run picks up where the last stopped.
+                let items = unconfirmed.filter { item in item.keys.contains { $0.map { !checked.contains($0) } ?? false } }
+                let earlierKeys = Set(unconfirmed.flatMap { $0.keys.compactMap { $0 } }).intersection(checked)
+                return (items, unconfirmed.count - items.count, earlierKeys.intersection(cloud).count, earlierKeys.subtracting(cloud).count)
+            }.value
             // Keeps going after the app is left, like the other long jobs.
             let job = BackgroundJob(title: "Checking older backups") { Uploader.shared.stopConfirming() }
             defer { job.finish() }
