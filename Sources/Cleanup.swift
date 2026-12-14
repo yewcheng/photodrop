@@ -438,8 +438,10 @@ final class Cleanup: ObservableObject {
                 Diag.note("clutter: paused checking blur: \(reason)")
                 break
             }
-            if index % 50 == 0 { status = "Checking for blur: \(index) of \(todo.count)" }
-            progress(.blur, index, todo.count, "Checking for blur: \(index) of \(todo.count)")
+            // Counted across the whole library, so a run that carries on doesn't look like it started again at 0.
+            let measured = photos.count - todo.count + index
+            if index % 50 == 0 { status = "Checking for blur: \(measured) of \(photos.count) photos" }
+            progress(.blur, measured, photos.count, "Checking for blur: \(measured) of \(photos.count) photos")
             guard let score = await Task.detached(priority: .utility, operation: { Self.photoSharpness(id) }).value else { continue }
             sharpness[id] = score
             if index % 200 == 199 { saveSharpness() }
