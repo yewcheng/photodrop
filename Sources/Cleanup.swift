@@ -138,6 +138,10 @@ final class Cleanup: ObservableObject {
         var screenshots: [String] = []
         var blurry: [String] = []
         var shortVideos: [String] = []
+        /// Backed-up videos over 200 MB, biggest first: a few of these free more space than thousands of photos.
+        var largeVideos: [String] = []
+        /// Backed-up screen recordings (iOS names them RPReplay_… or ScreenRecording_…).
+        var screenRecordings: [String] = []
         var bursts: [String] = []
         /// Clutter still waiting to be sent or checked; it becomes a suggestion once confirmed on the desktop.
         var asideCount = 0
@@ -156,6 +160,7 @@ final class Cleanup: ObservableObject {
         let (photos, videos, pending) = (uploader.deletablePhotos, uploader.deletableVideos, uploader.pendingIds)
         let (similar, screenshots, blurry, shortVideos, bursts, sizes) = (similar, screenshots, blurry, shortVideos, burstExtras, sizes)
         let keptSimilar = keptSimilar
+        let library = uploader.media
         Task {
             let result = await Task.detached(priority: .userInitiated) { () -> Summary in
                 let backedUp = Set(photos).union(videos)
@@ -180,10 +185,19 @@ final class Cleanup: ObservableObject {
                     unsent: aside.filter(pending.contains).sorted()
                 )
                 let total = { (ids: [String]) in ids.compactMap { sizes[$0] }.reduce(0, +) }
-                summary.bytes = [
+                let videoSet = Set(videos)
+                let backedVideos = library.filter { videoSet.contains($0.id) }
+                summary.largeVideos = backedVideos.filter { $0.size >= 200_000_000 }.sorted { $0.size > $1.size }.map(\.id)
+                summary.screenRecordings = backedVideos.filter {
+                    $0.filename.hasPrefix("RPReplay") || $0.filename.hasPrefix("ScreenRecording")
+                }.sorted { $0.size > $1.size }.map(\.id)
+                let videoSizes = Dictionary(backedVideos.map { ($0.id, $0.size) }, uniquingKeysWith: { a, _ in a })
+                summary.bytes["largeVideos"] = summary.largeVideos.compactMap { videoSizes[$0] }.reduce(0, +)
+                summary.bytes["screenRecordings"] = summary.screenRecordings.compactMap { videoSizes[$0] }.reduce(0, +)
+                summary.bytes.merge([
                     "similar": total(summary.similar.flatMap { $0.dropFirst() }), "screenshots": total(summary.screenshots),
                     "blurry": total(summary.blurry), "shortVideos": total(summary.shortVideos), "bursts": total(summary.bursts),
-                ]
+                ]) { a, _ in a }
                 return summary
             }.value
             if generation == summaryGeneration { summary = result }
@@ -208,14 +222,16 @@ final class Cleanup: ObservableObject {
         guard !running else { return }
         running = true
         let loaded = loading
-        sizes = Dictionary(uploader.media.map { ($0.id, $0.size) }, uniquingKeysWith: { first, _ in first })
-        let sizeSnapshot = sizes
-        let everything = Set(uploader.media.map(\.id))
+        let library = uploader.media // a copy is cheap; going through ~100,000 items isn't, so that's off the main thread
         units = 0
         stage = (.sort, 0, 1, "Getting ready…")
-        Diag.note("clutter: start, \(everything.count) items")
+        Diag.note("clutter: start, \(library.count) items")
         beginBackground()
         task = Task {
+            let (sizeSnapshot, everything) = await Task.detached(priority: .utility) {
+                (Dictionary(library.map { ($0.id, $0.size) }, uniquingKeysWith: { first, _ in first }), Set(library.map(\.id)))
+            }.value
+            sizes = sizeSnapshot
             await loaded?.value // saved blur scores, so finished photos aren't measured again
             // iOS ends, and marks failed, a background run whose progress stops moving, and some steps
             // (one screenshot through Apple's model, sorting 100,000 items) take a while. So it moves every few seconds.
@@ -240,7 +256,8 @@ final class Cleanup: ObservableObject {
             let readScreenshots = NotesStore.shared.readScreenshots
             let found = await Task.detached(priority: .utility) { Self.categorise(everything, readScreenshots: readScreenshots) }.value
             (screenshots, shortVideos, burstExtras) = (found.screenshots, found.shortVideos, found.bursts)
-            let keepBlurry = blurry.filter(Set(found.photos).contains)
+            let previousBlurry = blurry
+            let keepBlurry = await Task.detached(priority: .utility) { previousBlurry.filter(Set(found.photos).contains) }.value
             lastRun = Date()
             scanned = true
             saveResults()
@@ -255,13 +272,17 @@ final class Cleanup: ObservableObject {
             saveResults()
             if let reason = pauseReason() { status = reason; return }
             var compared = await Task.detached(priority: .utility) { Self.loadCompared() }.value
-            let before = found.runs.filter { compared[Self.key($0)] != nil }.count
+            let comparedSoFar = compared
+            let before = await Task.detached(priority: .utility) { found.runs.filter { comparedSoFar[Self.key($0)] != nil }.count }.value
             Diag.note("clutter: comparing, \(before) of \(found.runs.count) done before")
             var groups: [[String]] = []
             var reasons: [String: String] = [:]
             var sinceSave = 0
             for (index, run) in found.runs.enumerated() {
                 await BackgroundJob.giveWayToSending()
+                // Runs compared before are only looked up, with no waiting in between: thousands of them in a row
+                // held the main thread long enough for iOS to kill the app. Let the screen draw every so often.
+                if index % 100 == 0 { await Task.yield() }
                 if let reason = pauseReason() {
                     status = reason
                     Diag.note("clutter: paused comparing at \(index) of \(found.runs.count): \(reason)")
@@ -269,7 +290,7 @@ final class Cleanup: ObservableObject {
                     await Task.detached(priority: .utility) { Self.saveCompared(snapshot) }.value
                     return
                 }
-                progress(.compare, index, found.runs.count, "Comparing photos: \(index) of \(found.runs.count)")
+                if index % 20 == 0 { progress(.compare, index, found.runs.count, "Comparing photos: \(index) of \(found.runs.count)") }
                 if let saved = compared[Self.key(run)] {
                     groups += saved.groups
                     reasons.merge(saved.reasons) { a, _ in a }
@@ -286,9 +307,11 @@ final class Cleanup: ObservableObject {
                     Task.detached(priority: .utility) { Self.saveCompared(snapshot) }
                 }
             }
-            let current = Set(found.runs.map(Self.key))
-            let finished = compared.filter { current.contains($0.key) } // runs since changed or deleted drop out
-            await Task.detached(priority: .utility) { Self.saveCompared(finished) }.value
+            let allCompared = compared
+            await Task.detached(priority: .utility) {
+                let current = Set(found.runs.map(Self.key))
+                Self.saveCompared(allCompared.filter { current.contains($0.key) }) // runs since changed or deleted drop out
+            }.value
             similar = groups
             bestReasons = reasons
             blurry = keepBlurry
@@ -778,6 +801,15 @@ struct CleanupTab: View {
                 } footer: {
                     Text("Looks through the whole library on battery too, pausing only when the battery is under 20% or Low Power Mode is on. It keeps going after you leave the app. Only items confirmed on the desktop are suggested, and you choose what goes.")
                 }
+                if !uploader.deletablePhotos.isEmpty || !uploader.deletableVideos.isEmpty {
+                    Section {
+                        DeleteButtons(uploader: uploader)
+                    } header: {
+                        Text("Everything already on the desktop")
+                    } footer: {
+                        Text(DeleteButtons.warning(uploader))
+                    }
+                }
                 Section {
                     if uploader.confirming {
                         Button("Stop checking", role: .destructive) { uploader.stopConfirming() }
@@ -831,6 +863,8 @@ struct CleanupTab: View {
                             .disabled(cleanup.savingFrames)
                         }
                         link("Videos under 2 seconds", "Usually accidental", groups: [summary.shortVideos], grouped: false, bytes: summary.bytes["shortVideos"])
+                        link("Large videos", "Over 200 MB, biggest first", groups: [summary.largeVideos], grouped: false, bytes: summary.bytes["largeVideos"])
+                        link("Screen recordings", "Biggest first", groups: [summary.screenRecordings], grouped: false, bytes: summary.bytes["screenRecordings"])
                         link("Unpicked burst photos", "The burst's chosen photo stays", groups: [summary.bursts], grouped: false, bytes: summary.bytes["bursts"])
                     }
                 }

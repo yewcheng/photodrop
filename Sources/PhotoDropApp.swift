@@ -113,12 +113,6 @@ private struct BackupTab: View {
                 }
                 connection
                 send
-                if !uploader.deletablePhotos.isEmpty || !uploader.deletableVideos.isEmpty || uploader.deleteMessage != nil {
-                    Section("Free up phone space") {
-                        DeleteButtons(uploader: uploader)
-                        InfoRow(title: "About deleting", value: uploader.deleteMessage ?? "", info: DeleteButtons.warning(uploader), isWarning: false)
-                    }
-                }
                 if autoBackup {
                     let blockers = uploader.autoBlockers
                     Section {
@@ -368,7 +362,7 @@ private struct TransferProgress: View {
     }
 }
 
-private struct DeleteButtons: View {
+struct DeleteButtons: View {
     @ObservedObject var uploader: Uploader
 
     static func warning(_ uploader: Uploader) -> String {
