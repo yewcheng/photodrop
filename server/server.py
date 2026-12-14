@@ -619,7 +619,7 @@ def apply_destination(path: str) -> dict:
 
 
 @app.put("/file")
-async def put_file(request: Request, name: str, month: str, sha256: str, mtime: float) -> dict:
+async def put_file(request: Request, name: str, month: str, sha256: str, mtime: float, force: bool = False) -> dict:
     check_user(request)
     if not NAME_RE.match(name) or ".." in name or name.endswith(".part") or not MONTH_RE.match(month):
         raise HTTPException(400, "bad name or month")
@@ -656,7 +656,9 @@ async def put_file(request: Request, name: str, month: str, sha256: str, mtime: 
             known = conn.execute("SELECT state FROM files WHERE key=?", (key,)).fetchone()
             if known:
                 return {"key": key, "state": known["state"]}
-            if conn.execute("SELECT 1 FROM archive WHERE key=?", (key,)).fetchone():
+            # force: an older-backup item the phone couldn't confirm, sent again so it's stored and verified
+            # like any other (a same-named file already on the desktop is kept, never replaced).
+            if not force and conn.execute("SELECT 1 FROM archive WHERE key=?", (key,)).fetchone():
                 return {"key": key, "state": "archive"}
             os.replace(part, held)
             conn.execute(
