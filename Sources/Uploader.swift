@@ -1105,6 +1105,7 @@ final class Uploader: ObservableObject {
     /// Older-backup items sent again as fresh copies: the laptop stores and verifies them the normal way
     /// (keeping any same-named file already on the desktop), so they end up confirmed by checksum.
     private var forceIds: Set<String> = []
+    private var resendOutdatedNoted = false
 
     /// A file still to send: normally not on the laptop or desktop; for a re-send, not verified yet.
     private func needsSending(_ key: String?, of item: Media) -> Bool {
@@ -1123,6 +1124,7 @@ final class Uploader: ObservableObject {
             }.value
             guard !ids.isEmpty else { return }
             Diag.note("resend: \(ids.count) older-backup items")
+            resendOutdatedNoted = false
             forceIds = ids
             freshIds = ids
             start(ids: ids)
@@ -1498,6 +1500,12 @@ final class Uploader: ObservableObject {
         try Self.check(response)
         let reply = try JSONDecoder().decode(PutReply.self, from: data)
         if reply.state == "holding" { laptopKeys.insert(reply.key) } else { desktopKeys.insert(reply.key) }
+        if forceIds.contains(item.id), reply.state == "archive", !resendOutdatedNoted {
+            // A receiver from before "send again" answers as it always did and stores nothing.
+            resendOutdatedNoted = true
+            Diag.note("resend: the laptop's receiver is out of date and didn't store the copy; update server.py and restart it")
+            confirmStatus = "Nothing was stored: the receiver on the laptop is out of date. Update its server.py, restart it, then tap Send these again."
+        }
         let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize
         bytesFinished += Int64(size ?? 0)
     }
