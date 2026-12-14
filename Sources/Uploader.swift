@@ -513,8 +513,10 @@ final class Uploader: ObservableObject {
             let keys = items.filter { !identical.contains($0.id) }.flatMap { $0.keys.compactMap { $0 } }
             let stale = keys.filter { (presentAt[$0].map { Date().timeIntervalSince($0) > Self.presentFor }) ?? true }
             Diag.note("delete: \(items.count) items, asking laptop about \(stale.count) keys")
-            var unreachable = false
-            if !stale.isEmpty, baseURL != nil {
+            // Not heard from the laptop in the last minute (it's checked every 20 seconds): don't wait half a
+            // minute of retries on it, go straight to what it last confirmed.
+            var unreachable = !stale.isEmpty && (lastContact.map { Date().timeIntervalSince($0) > 60 } ?? true)
+            if !stale.isEmpty, baseURL != nil, !unreachable {
                 deleteMessage = "Checking the desktop still has \(stale.count == keys.count ? "them" : "\(stale.count) of them")…"
                 do {
                     _ = try await checkPresent(stale, waiting: { [weak self] _ in
@@ -528,8 +530,12 @@ final class Uploader: ObservableObject {
                     unreachable = true
                 }
             }
-            let present = Set(keys.filter { presentAt[$0] != nil })
+            // Laptop off or away: fall back on what it last confirmed. A file it verified by checksum on the
+            // desktop counts, so similar shots can still be cleared while it's switched off.
+            let laptopAway = unreachable || baseURL == nil
+            let present = Set(keys.filter { presentAt[$0] != nil || (laptopAway && verifiedKeys.contains($0)) })
             let safe = items.filter { identical.contains($0.id) || $0.keys.allSatisfy { $0.map(present.contains) == true } }.map(\.id)
+            if laptopAway { Diag.note("delete: laptop away, using its last confirmation for \(safe.count - identical.count) items") }
             // Couldn't ask the laptop: keep the rest marked and bring the delete prompt up when it's back.
             waitingDelete = unreachable ? Set(items.map(\.id)).subtracting(safe) : []
             if unreachable, !safe.isEmpty { deleteMessage = nil }
