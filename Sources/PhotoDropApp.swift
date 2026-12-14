@@ -86,6 +86,7 @@ struct ContentView: View {
             if phase == .background { Uploader.scheduleBackground() }
             if phase == .active {
                 uploader.resumeIfInterrupted()
+                Cleanup.shared.resumeIfInterrupted()
                 Task {
                     await uploader.loadLibrary()
                     NotesStore.shared.readNewScreenshots()
