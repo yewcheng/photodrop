@@ -248,6 +248,12 @@ final class Cleanup: ObservableObject {
             // Comparing pictures is the slow part, so it only runs on photos taken within a minute of each other.
             // Runs already compared are kept on disk, so a run iOS ends carries on where it stopped
             // instead of starting the comparing again from the first photo.
+            // Blur first: comparing similar shots takes much longer, and runs that iOS cut short during it
+            // never got as far as blur, which left Blurry photos empty.
+            blurry = keepBlurry
+            await findBlurry(found.photos)
+            saveResults()
+            if let reason = pauseReason() { status = reason; return }
             var compared = await Task.detached(priority: .utility) { Self.loadCompared() }.value
             let before = found.runs.filter { compared[Self.key($0)] != nil }.count
             Diag.note("clutter: comparing, \(before) of \(found.runs.count) done before")
@@ -402,19 +408,28 @@ final class Cleanup: ObservableObject {
             if index % 200 == 199 { saveSharpness() }
         }
         saveSharpness()
+        // Every photo measured so far counts, even if this run was paused: a pause used to leave the list empty,
+        // because the frame check below stopped early and its (empty) result replaced the earlier one.
         var blurry: [String] = []
         let blurred = photos.filter { (sharpness[$0] ?? .infinity) < Self.blurLimit }
+        var paused = false
         for (index, id) in blurred.enumerated() {
             guard let score = sharpness[id] else { continue }
-            if pauseReason() != nil { break }
+            if sharperFrames[id] != nil { continue }
+            if paused || pauseReason() != nil {
+                paused = true
+                blurry.append(id) // frames checked next time; listed as blurry meanwhile
+                continue
+            }
             progress(.frames, index, blurred.count, "Looking for sharper Live Photo frames: \(index) of \(blurred.count)")
-            if sharperFrames[id] == nil, let frame = await Self.bestLiveFrame(id), frame.score >= max(Self.blurLimit, score * Self.frameGain) {
+            if let frame = await Self.bestLiveFrame(id), frame.score >= max(Self.blurLimit, score * Self.frameGain) {
                 sharperFrames[id] = frame.time
-            } else if sharperFrames[id] == nil {
+            } else {
                 blurry.append(id)
             }
         }
         self.blurry = blurry
+        Diag.note("clutter: \(sharpness.count) photos measured for blur, \(blurry.count) blurry, \(sharperFrames.count) with a sharper Live Photo frame")
     }
 
     private func saveSharpness() {
